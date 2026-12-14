@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "exultia"
+version = "2.5.6"
+description = "Exultia (xul) Source-Available Autonomous Patching, Vendor-Native Security Updater, Compliance Drift & Rollback Daemon"
+readme = "README.md"
+requires-python = ">=3.8"
+license = "Elastic-2.0"
+
+[project.scripts]
+exultia = "exultia_cli.main:cli_entry"
+xul = "exultia_cli.main:cli_entry"
+vantage = "exultia_cli.main:cli_entry"
+praxis = "exultia_cli.main:cli_entry"
