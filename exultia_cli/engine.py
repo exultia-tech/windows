@@ -8861,7 +8861,7 @@ webhook_secret =
                 base_snaps.extend(new_snapshots)
                 self.save_snapshots(base_snaps)
             audit_detail = (
-                f"State={final_ev_state} [{rb_class}]. {v_out[:240]}"
+                f"State={final_ev_state} [{rb_class}]. {v_out[:1024]}"
                 if used_typed_primitives and v_out
                 else f"State={final_ev_state} [{rb_class}]. Verified: {ver_cmd_str}"
             )
