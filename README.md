@@ -9,14 +9,14 @@ Source-available Windows Server client agent for autonomous MSRC / WUA COM vulne
 
 ## Trust & Component Architecture
 
-Administrators run `exultia.exe` with `SYSTEM` / Administrator privileges. Publishing the complete daemon source permanently under **Elastic License 2.0 (`Elastic-2.0`)** lets your security team inspect every line of privileged Windows execution code and verify deterministic builds against our signed SLSA L2 DSSE release attestations—while keeping our proprietary intelligence engine private:
+Administrators run `exultia.exe` with `SYSTEM` / Administrator privileges. Publishing the complete daemon source under **Elastic License 2.0 (`Elastic-2.0`)** lets your security team inspect every line of Windows host execution code and verify deterministic builds against our signed SLSA L2 DSSE release attestations:
 
 | Component | Repository / Model | Scope |
 | --- | --- | --- |
 | **Windows Server Host Daemon (`exultia.exe`)** | **This repository (`Elastic-2.0`)** | Native PE32+ client patching engine, WUA COM MSRC installer, IIS/HTTP.sys/SMB/IPv6 typed primitives, Ed25519/DSSE verifier, TUF self-update client, SQLite rollback ledger |
 | **Linux Host Daemon (`exultia` / `xul`)** | [`exultia-tech/linux`](https://github.com/exultia-tech/linux) (`Elastic-2.0`) | `staticx` single-file ELF daemon for Ubuntu, Debian, Rocky/RHEL, and Alpine Linux + 78-control Linux compliance drift engine |
 | **Unified Proof & 9-Gate CI Hub** | [`exultia-tech/demo`](https://github.com/exultia-tech/demo) (`GPL-3.0-or-later`) | Centralized GitHub Actions proofs: SLSA L2 DSSE release verification, reproducible source builds of `linux` & `windows`, 4-distro 9-gate black-box harness & rolling lab reports |
-| **Vantage Engine, 28-Sandbox Lab, PureIDE, Axiom** | **Proprietary (`exultia.tech`)** | Threat ingestion (311 sources), fix compiler, lab validation orchestrator, hosted APIs, PureIDE Cloud Builder, 2,000-question Axiom bank |
+| **Vantage Engine, 28-Sandbox Lab, PureIDE, Axiom** | **Hosted Cloud Service (`exultia.tech`)** | Threat ingestion (311 sources), fix compiler, lab validation orchestrator, hosted APIs, PureIDE Cloud Builder, 2,000-question Axiom bank |
 
 ## Supported Windows Server Platforms (`x86_64`)
 

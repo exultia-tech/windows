@@ -22,4 +22,4 @@ Only the current release channel distributed via `https://exultia.tech/releases/
 
 - Never bypass `--offline-skip-provenance` or custom trust roots in production.
 - The local daemon executes **typed zero-shell primitives** (`file.install_dropin`, `sysctl.ensure`, `firewall.ensure_rule`, `service.reload`, `wua.install`, `registry.ensure_value`, etc.) rather than arbitrary unverified strings, and checks Ed25519 Digest v2 (`exultia-provenance-v2:...`) + `tuf-feed-v1` metadata signatures before mutating host state.
-- Proprietary server-side Vantage intelligence compilation, multi-sandbox validation orchestrators, PureIDE Cloud Builder, and Axiom exam banks operate behind authenticated APIs and are outside this public source tree.
+- Server-side Vantage feed compilation, multi-sandbox validation orchestrators, PureIDE Cloud Builder, and Axiom exam banks run as hosted cloud services behind authenticated APIs outside this repository.
