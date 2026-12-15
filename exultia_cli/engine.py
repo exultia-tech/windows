@@ -51,8 +51,10 @@ from .shirudo_bridge import query_shirudo_status
 from .tpm_attest import HashChainedEventLog, probe_tpm_capabilities
 from .evidence import (
     REMEDIATION_STATES,
+    command_declares_proof_marker,
     find_fail_closed_violations,
     validate_patch_semantics,
+    verify_execution_proof_output,
     capture_observed_host_state,
     infer_rollback_class,
     compute_percentile_stats,
@@ -1170,10 +1172,20 @@ webhook_secret =
         return None
 
     @staticmethod
-    def parse_sideloaded_config(config_path: Optional[Path]) -> Dict[str, Any]:
+    def parse_sideloaded_config(config_path: Optional[Path], strict: bool = False) -> Dict[str, Any]:
         """
         Parses an `exultia.conf` file (supporting INI `[section]` key=value format,
         flat key=value format, or JSON) into normalized PatchManagementPolicy & CLI keys.
+
+        Enforces Sharp-Edges configuration safety:
+          - Typos in boolean flags (e.g. `revert_drift = treu`) NEVER silently evaluate to `False`
+            (which would disable security controls); invalid tokens are rejected and recorded in
+            `config_warnings` / `config_sharp_edges` (or raise `ValueError` when `strict=True`).
+          - Out-of-bounds or non-numeric integers (`0`, `-1`, typos) are rejected rather than
+            accepted as infinite/disabled magic values.
+          - Malformed JSON configs are flagged explicitly rather than silently swallowed.
+          - Dangerous multi-key combinations (unconfirmed fullauto, non-loopback webhook without
+            explicit secret) are surfaced in `config_sharp_edges`.
         """
         if not config_path or not config_path.exists():
             return {}
@@ -1183,6 +1195,18 @@ webhook_secret =
             return {}
         if not raw:
             return {}
+
+        warnings: List[str] = []
+        sharp_edges: List[Dict[str, str]] = []
+
+        def _record_edge(code: str, key: str, message: str, severity: str = "ERROR") -> None:
+            warnings.append(f"[{code}] {key}: {message}")
+            sharp_edges.append({
+                "code": code,
+                "key": key,
+                "severity": severity,
+                "message": message,
+            })
 
         raw_kv: Dict[str, Any] = {}
         if raw.startswith("{"):
@@ -1195,8 +1219,17 @@ webhook_secret =
                                 raw_kv[sk.strip().lower()] = sv
                         else:
                             raw_kv[k.strip().lower()] = v
-            except Exception:
-                pass
+                else:
+                    _record_edge("SHARP_EDGE_JSON_ROOT", "root", "JSON config root must be an object", "ERROR")
+            except Exception as exc:
+                _record_edge("SHARP_EDGE_MALFORMED_JSON", "root", f"Malformed JSON configuration: {exc}", "ERROR")
+                if strict:
+                    raise ValueError(f"Malformed JSON in {config_path}: {exc}")
+                return {
+                    "config_file_path": str(config_path),
+                    "config_warnings": warnings,
+                    "config_sharp_edges": sharp_edges,
+                }
         else:
             for line in raw.splitlines():
                 s = line.strip()
@@ -1214,16 +1247,50 @@ webhook_secret =
                     v_str = v_str[1:-1]
                 raw_kv[k] = v_str
 
-        def _to_bool(val: Any) -> bool:
+        _TRUE_TOKENS = frozenset({"1", "true", "yes", "on", "enabled"})
+        _FALSE_TOKENS = frozenset({"0", "false", "no", "off", "disabled"})
+
+        def _parse_strict_bool(key_name: str, val: Any) -> Optional[bool]:
             if isinstance(val, bool):
                 return val
-            return str(val).strip().lower() in ("1", "true", "yes", "on", "enabled")
+            if isinstance(val, int) and val in (0, 1):
+                return bool(val)
+            tok = str(val).strip().lower()
+            if tok in _TRUE_TOKENS:
+                return True
+            if tok in _FALSE_TOKENS:
+                return False
+            _record_edge(
+                "SHARP_EDGE_INVALID_BOOL",
+                key_name,
+                f"Invalid boolean token {val!r}; refusing silent false fallback (expected true/false/yes/no/1/0)",
+                "ERROR",
+            )
+            return None
 
-        def _to_int(val: Any, default: int) -> int:
-            try:
-                return int(str(val).strip())
-            except Exception:
+        def _parse_bounded_int(key_name: str, val: Any, default: int, min_val: int, max_val: int) -> int:
+            if isinstance(val, bool):
+                _record_edge("SHARP_EDGE_INVALID_INT", key_name, f"Boolean {val!r} invalid for integer setting", "ERROR")
                 return default
+            try:
+                parsed = int(str(val).strip())
+            except Exception:
+                _record_edge(
+                    "SHARP_EDGE_INVALID_INT",
+                    key_name,
+                    f"Non-integer value {val!r}; falling back to safe default {default}",
+                    "ERROR",
+                )
+                return default
+            if parsed < min_val or parsed > max_val:
+                _record_edge(
+                    "SHARP_EDGE_INT_OUT_OF_BOUNDS",
+                    key_name,
+                    f"Value {parsed} outside allowed range [{min_val}, {max_val}]; using safe default {default}",
+                    "ERROR",
+                )
+                return default
+            return parsed
 
         norm: Dict[str, Any] = {"config_file_path": str(config_path)}
 
@@ -1257,21 +1324,23 @@ webhook_secret =
         }
         for src_k, dst_k in bool_map.items():
             if src_k in raw_kv and str(raw_kv[src_k]).strip() != "":
-                norm[dst_k] = _to_bool(raw_kv[src_k])
+                b_val = _parse_strict_bool(src_k, raw_kv[src_k])
+                if b_val is not None:
+                    norm[dst_k] = b_val
 
         int_map = {
-            "ring": ("ring", 0),
-            "sync_interval": ("sync_interval", 60),
-            "interval": ("sync_interval", 60),
-            "webhook_port": ("webhook_port", 8765),
-            "drain_grace_seconds": ("drain_grace_seconds", 15),
-            "tpm_pcr_index": ("tpm_pcr_index", 16),
-            "update_check_interval": ("update_check_interval", 3600),
-            "check_interval_sec": ("update_check_interval", 3600),
+            "ring": ("ring", 0, 0, 10),
+            "sync_interval": ("sync_interval", 14400, 1, 604800),
+            "interval": ("sync_interval", 14400, 1, 604800),
+            "webhook_port": ("webhook_port", 8765, 1, 65535),
+            "drain_grace_seconds": ("drain_grace_seconds", 15, 0, 3600),
+            "tpm_pcr_index": ("tpm_pcr_index", 16, 0, 23),
+            "update_check_interval": ("update_check_interval", 3600, 10, 604800),
+            "check_interval_sec": ("update_check_interval", 3600, 10, 604800),
         }
-        for src_k, (dst_k, dflt) in int_map.items():
+        for src_k, (dst_k, dflt, min_v, max_v) in int_map.items():
             if src_k in raw_kv and str(raw_kv[src_k]).strip() != "":
-                norm[dst_k] = _to_int(raw_kv[src_k], dflt)
+                norm[dst_k] = _parse_bounded_int(src_k, raw_kv[src_k], dflt, min_v, max_v)
 
         str_map = {
             "os_distro": "target_os",
@@ -1376,6 +1445,47 @@ webhook_secret =
             if sf_key in raw_kv and str(raw_kv[sf_key]).strip():
                 sf = raw_kv[sf_key]
                 norm["secondary_feeds"] = sf if isinstance(sf, list) else [x.strip() for x in str(sf).split(",") if x.strip()]
+
+        # Multi-setting sharp-edge combination validation
+        if norm.get("fullauto_enabled") and not norm.get("fullauto_confirmed"):
+            _record_edge(
+                "SHARP_EDGE_UNCONFIRMED_FULLAUTO",
+                "fullauto_enabled",
+                "fullauto_enabled=true requires explicit fullauto_confirmed=true",
+                "ERROR",
+            )
+        wh_host = str(norm.get("webhook_host") or "127.0.0.1").strip().lower()
+        if norm.get("webhook_enabled") and wh_host not in ("127.0.0.1", "localhost", "::1") and not norm.get("webhook_secret"):
+            _record_edge(
+                "SHARP_EDGE_REMOTE_WEBHOOK_NO_SECRET",
+                "webhook_host",
+                f"Non-loopback webhook_host '{wh_host}' configured without explicit webhook_secret",
+                "WARN",
+            )
+        if norm.get("allow_downgrade"):
+            _record_edge(
+                "SHARP_EDGE_ALLOW_DOWNGRADE",
+                "allow_downgrade",
+                "allow_downgrade=true weakens monotonic TUF self-update anti-rollback protection",
+                "WARN",
+            )
+        if norm.get("allow_synthetic_lab"):
+            _record_edge(
+                "SHARP_EDGE_SYNTHETIC_LAB_ENABLED",
+                "allow_synthetic_lab",
+                "allow_synthetic_lab=true permits synthetic lab advisories; disable on production fleets",
+                "WARN",
+            )
+
+        if warnings:
+            norm["config_warnings"] = warnings
+            norm["config_sharp_edges"] = sharp_edges
+            err_edges = [e for e in sharp_edges if e.get("severity") == "ERROR"]
+            if strict and err_edges:
+                raise ValueError(
+                    f"Config sharp-edge validation failed for {config_path}: "
+                    + "; ".join(f"{e['code']} ({e['key']}: {e['message']})" for e in err_edges)
+                )
 
         return norm
 
@@ -1763,6 +1873,8 @@ webhook_secret =
         buf.clear()
 
     def log_audit(self, action: str, cve_id: str, status: str, details: str, latency_ms: float = 0.0):
+        if getattr(self, "_daemon_dry_run", False):
+            return
         entry = AuditEntry(
             timestamp=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             action=action,
@@ -6408,6 +6520,15 @@ webhook_secret =
         print(f"[Kinetic] Verified {len(raw_patches)} Vantage patches from mirror {base} (seq={manifest.get('snapshotSeq')}).")
         return [KineticPatch.from_dict(p, default_feed_source="primary") for p in raw_patches]
 
+    def _emit_notice(self, message: str) -> None:
+        """
+        Routes operational/failover notices to stderr only when `--json` stdout mode is active,
+        and to stdout otherwise so Windows PowerShell 5.1 wrappers (`$ErrorActionPreference = 'Stop'`
+        with `2>&1`) never raise `NativeCommandError` on healthy failover messages.
+        """
+        stream = sys.stderr if getattr(self, "_json_output_mode", False) else sys.stdout
+        stream.write(message if message.endswith("\n") else message + "\n")
+
     def _try_fetch_from_mirrors(
         self,
         mirror_urls: List[str],
@@ -6421,7 +6542,7 @@ webhook_secret =
                 if res:
                     return res
             except Exception as exc:
-                sys.stderr.write(f"[Kinetic] Notice: Mirror {m_url} rejected/unreachable ({redact_secret(str(exc))}).\n")
+                self._emit_notice(f"[Kinetic] Notice: Mirror {m_url} rejected/unreachable ({redact_secret(str(exc))}).\n")
         return None
 
     def fetch_feed(
@@ -6659,7 +6780,7 @@ webhook_secret =
                         except Exception:
                             pass
                         clean_detail = redact_secret(err_detail_str)
-                        sys.stderr.write(
+                        self._emit_notice(
                             f"[Exultia License Warning] Live feed returned HTTP {http_err.code} ({err_code_str}): "
                             f"{clean_detail} — falling back to 30-day delayed evaluation mirror.\n"
                         )
@@ -6681,11 +6802,11 @@ webhook_secret =
                     if mirrored:
                         primary_patches = [p for p in mirrored if p.matches_identifier(cve_filter)] if cve_filter else mirrored
                     elif cache_file.is_file():
-                        sys.stderr.write(f"[Kinetic] Notice: Upstream feed unreachable ({safe_err}). Using cached feed ({cache_file}).\n")
+                        self._emit_notice(f"[Kinetic] Notice: Upstream feed unreachable ({safe_err}). Using cached feed ({cache_file}).\n")
                         cached_rows = self._load_normalized_feed_file_rows(cache_file, source_label="primary")
                         primary_patches = [KineticPatch.from_dict(p, default_feed_source="primary") for p in cached_rows]
                     else:
-                        sys.stderr.write(f"[Kinetic] Notice: Could not reach live feed ({safe_err}). Using verified baseline feed.\n")
+                        self._emit_notice(f"[Kinetic] Notice: Could not reach live feed ({safe_err}). Using verified baseline feed.\n")
                         primary_patches = [KineticPatch.from_dict(p, default_feed_source="primary") for p in DEFAULT_FALLBACK_PATCHES]
             except Exception as e:
                 safe_err = redact_secret(str(e))
@@ -6697,11 +6818,11 @@ webhook_secret =
                 if mirrored:
                     primary_patches = [p for p in mirrored if p.matches_identifier(cve_filter)] if cve_filter else mirrored
                 elif cache_file.is_file():
-                    sys.stderr.write(f"[Kinetic] Notice: Upstream feed unreachable ({safe_err}). Using cached feed ({cache_file}).\n")
+                    self._emit_notice(f"[Kinetic] Notice: Upstream feed unreachable ({safe_err}). Using cached feed ({cache_file}).\n")
                     cached_rows = self._load_normalized_feed_file_rows(cache_file, source_label="primary")
                     primary_patches = [KineticPatch.from_dict(p, default_feed_source="primary") for p in cached_rows]
                 else:
-                    sys.stderr.write(f"[Kinetic] Notice: Could not reach live feed ({safe_err}). Using verified baseline feed.\n")
+                    self._emit_notice(f"[Kinetic] Notice: Could not reach live feed ({safe_err}). Using verified baseline feed.\n")
                     primary_patches = [KineticPatch.from_dict(p, default_feed_source="primary") for p in DEFAULT_FALLBACK_PATCHES]
 
         # If a specific UVI or CVE identifier was requested and not yet in primary_patches,
@@ -7747,6 +7868,11 @@ webhook_secret =
                 timeout=cmd_timeout,
                 env=env
             )
+            self._last_shell_streams = {
+                "cmd": cmd,
+                "stdout": res.stdout or "",
+                "stderr": res.stderr or "",
+            }
             output = (res.stdout + res.stderr).strip()
             if res.returncode == 0:
                 return (0, output)
@@ -7989,6 +8115,11 @@ webhook_secret =
                                 env=retry_env,
                             )
                         retry_out = (retry_res.stdout + retry_res.stderr).strip()
+                        self._last_shell_streams = {
+                            "cmd": cmd,
+                            "stdout": retry_res.stdout or "",
+                            "stderr": retry_res.stderr or "",
+                        }
                         if retry_res.returncode == 0:
                             if not is_local_reflex and remote_argv is not None:
                                 self.save_learned_heal(cmd, repaired_cmd, heal_res)
@@ -8744,6 +8875,37 @@ webhook_secret =
                     v_code, v_out = (b_v_code, batch_out)
 
         if not used_typed_primitives and not used_fast_batch_shell:
+            req_marker = command_declares_proof_marker(ver_cmd_str)
+            require_precheck_fail = bool(
+                req_marker is not None
+                or getattr(patch.hot_mitigation, "require_precheck_fail", False)
+            )
+            if require_precheck_fail and not in_fast_batch_mem:
+                pre_code, pre_out = self.execute_shell(ver_cmd_str, dry_run=False, allow_self_heal=False)
+                last_pre = getattr(self, "_last_shell_streams", None) or {}
+                pre_stdout = last_pre.get("stdout", pre_out) if last_pre.get("cmd") == ver_cmd_str else pre_out
+                pre_stderr = last_pre.get("stderr", "") if last_pre.get("cmd") == ver_cmd_str else ""
+                pre_proof = verify_execution_proof_output(pre_code, pre_stdout, pre_stderr, required_marker=req_marker)
+                if req_marker and not pre_proof["marker_reached"]:
+                    gap_msg = f"Baseline verification failed to reach stdout marker '{req_marker}' ({pre_proof['evidence_gap']})"
+                    print(f"  [Kinetic Proof Gate] [INSUFFICIENT_EVIDENCE] {snap_cve_key}: {gap_msg}")
+                    self.log_audit("PRECHECK_MARKER_MISSING", snap_cve_key, "INSUFFICIENT_EVIDENCE", gap_msg, (time.time() - t0) * 1000)
+                    self.record_eval_outcome(patch, "INSUFFICIENT_EVIDENCE", gap_msg[:160])
+                    if new_snapshots:
+                        self.rollback_patch(cve_id=snap_cve_key)
+                    return False
+                if pre_proof["passed"]:
+                    msg_ok = f"Baseline verification already satisfied prior to mutation ({ver_cmd_str}); zero host mutation needed."
+                    if not quiet:
+                        print(f"[Kinetic Proof Gate] [ALREADY_COMPLIANT] {snap_cve_key}: {msg_ok}")
+                    if new_snapshots:
+                        for ns in new_snapshots:
+                            ns.status = "superseded_noop"
+                        self.save_snapshots([s for s in snapshots if s.snapshot_id not in {ns.snapshot_id for ns in new_snapshots}])
+                    self.log_audit("PRECHECK_ALREADY_COMPLIANT", snap_cve_key, "MITIGATED", msg_ok, (time.time() - t0) * 1000)
+                    self.record_eval_outcome(patch, "MITIGATED", "already_compliant_precheck")
+                    return True
+
             if invokes_child_xul and getattr(self, "_in_batch_tx", False):
                 self.flush_batch_state(reload_from_disk=False)
             for cmd in patch.hot_mitigation.commands:
@@ -8771,17 +8933,30 @@ webhook_secret =
                 self.flush_batch_state(reload_from_disk=True)
             v_code, v_out = self.execute_shell(ver_cmd_str, dry_run=False)
 
+        req_post_marker = command_declares_proof_marker(ver_cmd_str) if not used_typed_primitives else None
+        post_marker_ok = True
+        post_marker_gap: Optional[str] = None
+        if req_post_marker and not (platform.system() == "Windows" and is_test_mode and not is_windows_native_patch):
+            last_post = getattr(self, "_last_shell_streams", None) or {}
+            post_stdout = last_post.get("stdout", v_out) if last_post.get("cmd") == ver_cmd_str else v_out
+            post_stderr = last_post.get("stderr", "") if last_post.get("cmd") == ver_cmd_str else ""
+            post_proof = verify_execution_proof_output(v_code, post_stdout, post_stderr, required_marker=req_post_marker)
+            post_marker_ok = bool(post_proof["passed"])
+            post_marker_gap = post_proof.get("evidence_gap")
+            if not post_marker_ok and post_marker_gap:
+                v_out = f"Proof marker '{req_post_marker}' validation failed ({post_marker_gap}): {v_out}"
+
         if used_typed_primitives:
             verified = (v_code == 0)
         elif platform.system() == "Windows":
             if is_windows_native_patch and os.environ.get("KINETIC_TEST_MODE") != "1":
-                verified = (v_code == 0)
+                verified = (v_code == 0) and post_marker_ok
             elif is_test_mode and not is_windows_native_patch:
                 verified = True
             else:
-                verified = (v_code == 0)
+                verified = (v_code == 0) and post_marker_ok
         else:
-            verified = (v_code == 0)
+            verified = (v_code == 0) and post_marker_ok
 
         latency = (time.time() - t0) * 1000
 

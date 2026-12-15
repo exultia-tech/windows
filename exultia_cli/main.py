@@ -27,7 +27,11 @@ from .runtime_env import (
     mask_proxy_url,
     open_url,
 )
-from .compliance_drift import ComplianceDriftManager
+from .compliance_drift import (
+    ComplianceDriftManager,
+    audit_insecure_defaults,
+    audit_supply_chain_lockfiles,
+)
 from .shirudo_bridge import (
     collect_shirudo_attestation,
     install_shirudo_package,
@@ -677,6 +681,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     audit_parser = subparsers.add_parser("audit", parents=[common_parser])
     _add_drift_policy_flags(audit_parser)
+    audit_parser.add_argument("--insecure-defaults", dest="insecure_defaults", action="store_true", default=False, help="Audit host/service configs for insecure defaults with drop-in refutation")
+    audit_parser.add_argument("--supply-chain", dest="supply_chain", action="store_true", default=False, help="Offline supply-chain lockfile, lifecycle hook, and binary artifact audit")
+    audit_parser.add_argument("--target-dir", dest="target_dir", default=None, help="Target directory or root path for --supply-chain / --insecure-defaults")
 
     fix_parser = subparsers.add_parser("fix", parents=[common_parser])
     _add_drift_policy_flags(fix_parser)
@@ -761,6 +768,7 @@ def build_parser() -> argparse.ArgumentParser:
     cfg_parser.add_argument("--init", action="store_true")
     cfg_parser.add_argument("--show", action="store_true")
     cfg_parser.add_argument("--path", action="store_true")
+    cfg_parser.add_argument("--validate", action="store_true", default=False, help="Run strict sharp-edge validation on exultia.conf")
     cfg_parser.add_argument("--set", dest="set_pairs", action="append", default=None)
     cfg_parser.add_argument("--out", "--output", dest="output_path", default=None)
     cfg_parser.add_argument("--force", action="store_true")
@@ -1190,6 +1198,7 @@ def _cli_entry_impl(raw_argv: Optional[List[str]] = None):
         config_path=getattr(args, "config_file", None),
         allow_custom_pubkey=bool(getattr(args, "allow_custom_pubkey", False)),
     )
+    engine._json_output_mode = bool(getattr(args, "json", False))
     if getattr(args, "allow_synthetic_lab", False):
         engine.allow_synthetic_lab = True
     if getattr(args, "strict_primitives", False):
@@ -1756,6 +1765,42 @@ def _cli_entry_impl(raw_argv: Optional[List[str]] = None):
         )
 
     elif args.command == "audit":
+        if getattr(args, "insecure_defaults", False):
+            insec_rep = audit_insecure_defaults(custom_root=getattr(args, "target_dir", None))
+            if args.json:
+                print(json.dumps(insec_rep, indent=2))
+            else:
+                print("\n======================================================================")
+                print("  EXULTIA INSECURE-DEFAULTS & EFFECTIVE-CONFIG REFUTATION AUDIT")
+                print("======================================================================")
+                print(f"  Scanned Root:       {insec_rep['scannedRoot']}")
+                print(f"  Confirmed Findings: {insec_rep['totalFindings']} | Refuted Candidates: {insec_rep['totalRefuted']}")
+                print(f"  Coverage Summary:   {insec_rep['coverage']}")
+                for f_item in insec_rep["findings"]:
+                    print(f"  • [{f_item['severity']}] [{f_item['category']}] {f_item['file']}:{f_item['line']} — {f_item['detail']}")
+                for r_item in insec_rep["refutedCandidates"]:
+                    print(f"  • [REFUTED] [{r_item['category']}] {r_item['file']}:{r_item['line']} — {r_item['refutation_reason']}")
+                print("======================================================================\n")
+            sys.exit(1 if insec_rep["totalFindings"] > 0 else 0)
+
+        if getattr(args, "supply_chain", False):
+            sc_target = getattr(args, "target_dir", None) or os.getcwd()
+            sc_rep = audit_supply_chain_lockfiles(sc_target)
+            if args.json:
+                print(json.dumps(sc_rep, indent=2))
+            else:
+                print("\n======================================================================")
+                print("  EXULTIA OFFLINE SUPPLY-CHAIN LOCKFILE & LIFECYCLE RISK AUDIT")
+                print("======================================================================")
+                print(f"  Target Directory:      {sc_rep['targetDir']}")
+                print(f"  Manifests Found:       {', '.join(sc_rep['manifestsFound']) or 'None'}")
+                print(f"  Dependencies Assessed: {sc_rep['dependenciesAssessed']} | Flagged Findings: {sc_rep['totalFindings']}")
+                print(f"  Tri-State Coverage:    {sc_rep['coverage']}")
+                for f_item in sc_rep["findings"]:
+                    print(f"  • [{f_item['severity']}] [{f_item['criterion']}] {f_item['package']} — {f_item['detail']}")
+                print("======================================================================\n")
+            sys.exit(0 if sc_rep["status"] == "clean" else 1)
+
         _run_drift_command(
             engine,
             "audit",
@@ -2380,6 +2425,43 @@ def _cli_entry_impl(raw_argv: Optional[List[str]] = None):
             active_path = engine.active_config_file or engine.discover_config_file_path(target_out)
             print(str(active_path) if active_path else "None")
             sys.exit(0)
+
+        if getattr(args, "validate", False):
+            val_path = (
+                Path(target_out)
+                if target_out
+                else (engine.active_config_file or engine.discover_config_file_path(None))
+            )
+            if not val_path or not Path(val_path).is_file():
+                err_payload = {
+                    "valid": False,
+                    "config_file": str(val_path) if val_path else None,
+                    "error": "Configuration file not found",
+                    "sharp_edges": [],
+                }
+                if args.json:
+                    print(json.dumps(err_payload, indent=2))
+                else:
+                    sys.stderr.write("[Exultia Config Validate] No configuration file found to validate.\n")
+                sys.exit(2)
+            parsed_val = KineticEngine.parse_sideloaded_config(Path(val_path), strict=False)
+            edges = list(parsed_val.get("config_sharp_edges") or [])
+            err_edges = [e for e in edges if e.get("severity") == "ERROR"]
+            val_payload = {
+                "valid": len(err_edges) == 0,
+                "config_file": str(val_path),
+                "error_count": len(err_edges),
+                "warning_count": len(edges) - len(err_edges),
+                "sharp_edges": edges,
+            }
+            if args.json:
+                print(json.dumps(val_payload, indent=2))
+            else:
+                status_lbl = "PASS" if len(err_edges) == 0 else "FAIL"
+                print(f"[Exultia Config Validate] [{status_lbl}] {val_path} (errors={len(err_edges)}, warnings={len(edges) - len(err_edges)})")
+                for edge in edges:
+                    print(f"  • [{edge.get('severity')}] {edge.get('code')} ({edge.get('key')}): {edge.get('message')}")
+            sys.exit(0 if len(err_edges) == 0 else 1)
 
         # Default or --show: display active exultia.conf path and effective preferences
         active_path = engine.active_config_file or engine.discover_config_file_path(target_out)

@@ -9,6 +9,7 @@ and deterministic reversion back to authoritative hardened baselines.
 import os
 import re
 import sys
+import json
 import time
 import shutil
 import hashlib
@@ -16,9 +17,10 @@ import platform
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import List, Dict, Optional, Tuple, Any, Callable
+from typing import List, Dict, Optional, Tuple, Any, Callable, Union
 
 from .runtime_env import clean_host_env, resolve_host_binary
+from .evidence import ProbeSignal, summarize_probe_signals
 from .drift_adapters import PlatformAdapter, resolve_platform_adapter
 from .drift_controls import evaluate_control, remediate_control
 from .drift_policy import (
@@ -1053,3 +1055,815 @@ class ComplianceDriftManager:
                 results.append(RevertResult(ctrl, False, "No revert function registered", snap_id))
 
         return results
+
+
+# ==============================================================================
+# RUNTIME INSECURE-DEFAULTS AUDITOR WITH REFUTING VERIFIER (ZERO-AI DETERMINISTIC)
+# ==============================================================================
+
+
+def audit_insecure_defaults(custom_root: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
+    """
+    Audits deployed host/service configurations across 6 insecure-default categories:
+      1. fallback_secrets      (hardcoded dev/fallback secrets in service env/config files)
+      2. default_credentials   (seeded admin/root/postgres blank or default passwords)
+      3. fail_open_switches    (REQUIRE_AUTH=false, protected-mode no, pg_hba trust)
+      4. weak_crypto           (MD5/SHA1/RC4/SSLv3/TLSv1.0 directives)
+      5. permissive_access     (CORS *, 0.0.0.0 unauthenticated daemon sockets, 0777/0666 configs)
+      6. debug_leakage         (APP_DEBUG=true, display_errors=On, server_tokens on)
+
+    Applies a deterministic Refuting Verifier starting from `refuted=True`:
+      - Checks whether higher-precedence drop-in files (e.g., `sshd_config.d/*.conf`,
+        `redis.conf.d/*.conf`, `nginx/conf.d/*.conf`) or loopback-only binds (`127.0.0.1`)
+        override or isolate the candidate before reporting an actionable finding.
+    """
+    root = Path(custom_root) if custom_root is not None else (Path("C:/") if os.name == "nt" else Path("/"))
+
+    def _rpath(rel_posix: str) -> Path:
+        return root / rel_posix.lstrip("/\\")
+
+    def _read_safe(p: Path) -> Optional[str]:
+        try:
+            if p.is_file() and not p.is_symlink() and p.stat().st_size <= 2 * 1024 * 1024:
+                return p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        return None
+
+    def _read_dropin_texts(dir_path: Path, suffix: str = ".conf") -> str:
+        chunks: List[str] = []
+        try:
+            if dir_path.is_dir():
+                for child in sorted(dir_path.iterdir()):
+                    if child.is_file() and child.name.endswith(suffix):
+                        txt = _read_safe(child)
+                        if txt:
+                            chunks.append(txt)
+        except OSError:
+            pass
+        return "\n".join(chunks)
+
+    signals: Dict[str, ProbeSignal] = {}
+    findings: List[Dict[str, Any]] = []
+    refuted: List[Dict[str, Any]] = []
+
+    # 1. SSHD Insecure Defaults + Drop-in Refutation
+    sshd_main = _rpath("/etc/ssh/sshd_config")
+    sshd_txt = _read_safe(sshd_main)
+    if sshd_txt is None:
+        if _rpath("/etc/ssh").exists():
+            signals["sshd_defaults"] = ProbeSignal.unassessable("Unable to read /etc/ssh/sshd_config")
+        else:
+            signals["sshd_defaults"] = ProbeSignal.not_applicable("/etc/ssh not present on host")
+    else:
+        dropin_txt = _read_dropin_texts(_rpath("/etc/ssh/sshd_config.d"), ".conf")
+        sshd_flagged = 0
+        for line_no, raw_ln in enumerate(sshd_txt.splitlines(), 1):
+            ln = raw_ln.strip()
+            if not ln or ln.startswith("#"):
+                continue
+            low = ln.lower()
+            if re.match(r"^permitemptypasswords\s+yes\b", low):
+                if re.search(r"(?mi)^\s*permitemptypasswords\s+no\b", dropin_txt):
+                    refuted.append({
+                        "category": "default_credentials",
+                        "file": str(sshd_main),
+                        "line": line_no,
+                        "candidate": ln,
+                        "refuted": True,
+                        "refutation_reason": "Overridden by PermitEmptyPasswords no in sshd_config.d drop-in",
+                    })
+                else:
+                    sshd_flagged += 1
+                    findings.append({
+                        "category": "default_credentials",
+                        "severity": "CRITICAL",
+                        "kind": "unconditional",
+                        "file": str(sshd_main),
+                        "line": line_no,
+                        "directive": ln,
+                        "detail": "SSH PermitEmptyPasswords enabled without drop-in override",
+                    })
+            elif re.match(r"^ciphers\s+.*(?:arcfour|3des-cbc|aes128-cbc)\b", low):
+                if re.search(r"(?mi)^\s*ciphers\s+(?!.*(?:arcfour|3des-cbc|-cbc))", dropin_txt):
+                    refuted.append({
+                        "category": "weak_crypto",
+                        "file": str(sshd_main),
+                        "line": line_no,
+                        "candidate": ln,
+                        "refuted": True,
+                        "refutation_reason": "Weak SSH cipher list superseded by hardened Ciphers in sshd_config.d",
+                    })
+                else:
+                    sshd_flagged += 1
+                    findings.append({
+                        "category": "weak_crypto",
+                        "severity": "HIGH",
+                        "kind": "unconditional",
+                        "file": str(sshd_main),
+                        "line": line_no,
+                        "directive": ln,
+                        "detail": "Weak legacy CBC/RC4 SSH cipher enabled in sshd_config",
+                    })
+        signals["sshd_defaults"] = (
+            ProbeSignal.flagged(f"{sshd_flagged} unrefuted sshd insecure default(s)", sshd_flagged)
+            if sshd_flagged
+            else ProbeSignal.clean("Evaluated sshd_config + sshd_config.d overrides", 0)
+        )
+
+    # 2. Redis / Valkey Fail-Open & Unauthenticated Network Bind + Refutation
+    redis_checked = False
+    for svc_key, cfg_rel, drop_rel in (
+        ("redis", "/etc/redis/redis.conf", "/etc/redis/redis.conf.d"),
+        ("valkey", "/etc/valkey/valkey.conf", "/etc/valkey/valkey.conf.d"),
+    ):
+        cfg_p = _rpath(cfg_rel)
+        txt = _read_safe(cfg_p)
+        if txt is None:
+            continue
+        redis_checked = True
+        drop_txt = _read_dropin_texts(_rpath(drop_rel), ".conf")
+        merged = txt + "\n" + drop_txt
+        has_requirepass = bool(re.search(r"(?mi)^\s*requirepass\s+\S+", merged))
+        binds = re.findall(r"(?mi)^\s*bind\s+([^\r\n#]+)", merged)
+        effective_bind = binds[-1].strip() if binds else ""
+        is_loopback_only = bool(effective_bind) and all(
+            tok in ("127.0.0.1", "::1", "localhost", "-::1")
+            for tok in effective_bind.split()
+        )
+        prot_matches = re.findall(r"(?mi)^\s*protected-mode\s+(yes|no)\b", merged)
+        prot_no = bool(prot_matches and prot_matches[-1].lower() == "no")
+        svc_flags = 0
+        if prot_no:
+            if is_loopback_only and has_requirepass:
+                refuted.append({
+                    "category": "fail_open_switches",
+                    "file": str(cfg_p),
+                    "line": 1,
+                    "candidate": "protected-mode no",
+                    "refuted": True,
+                    "refutation_reason": f"{svc_key} bound strictly to loopback ({effective_bind}) with requirepass set",
+                })
+            else:
+                svc_flags += 1
+                findings.append({
+                    "category": "fail_open_switches",
+                    "severity": "CRITICAL" if not has_requirepass else "HIGH",
+                    "kind": "unconditional",
+                    "file": str(cfg_p),
+                    "line": 1,
+                    "directive": "protected-mode no",
+                    "detail": f"{svc_key} protected-mode disabled on non-loopback or unauthenticated instance",
+                })
+        elif not is_loopback_only and effective_bind and not has_requirepass:
+            svc_flags += 1
+            findings.append({
+                "category": "permissive_access",
+                "severity": "CRITICAL",
+                "kind": "unconditional",
+                "file": str(cfg_p),
+                "line": 1,
+                "directive": f"bind {effective_bind}",
+                "detail": f"{svc_key} exposed on non-loopback interface ({effective_bind}) without requirepass",
+            })
+        signals[f"{svc_key}_defaults"] = (
+            ProbeSignal.flagged(f"{svc_flags} {svc_key} insecure default(s)", svc_flags)
+            if svc_flags
+            else ProbeSignal.clean(f"Evaluated {svc_key} config & drop-ins", 0)
+        )
+    if not redis_checked:
+        signals["redis_defaults"] = ProbeSignal.not_applicable("Redis/Valkey config not present on host")
+
+    # 3. Docker Daemon Unauthenticated TCP Socket / Insecure Registries
+    docker_cfg = _rpath("/etc/docker/daemon.json")
+    docker_txt = _read_safe(docker_cfg)
+    if docker_txt is None:
+        signals["docker_defaults"] = ProbeSignal.not_applicable("/etc/docker/daemon.json not present")
+    else:
+        try:
+            d_obj = json.loads(docker_txt)
+            d_flags = 0
+            hosts = d_obj.get("hosts") if isinstance(d_obj, dict) else []
+            has_tls_verify = bool(isinstance(d_obj, dict) and d_obj.get("tlsverify") is True)
+            for h in (hosts or []):
+                hs = str(h).strip().lower()
+                if hs.startswith("tcp://") and not hs.startswith(("tcp://127.0.0.1", "tcp://localhost")):
+                    if has_tls_verify:
+                        refuted.append({
+                            "category": "permissive_access",
+                            "file": str(docker_cfg),
+                            "line": 1,
+                            "candidate": str(h),
+                            "refuted": True,
+                            "refutation_reason": "Docker TCP socket protected by tlsverify=true",
+                        })
+                    else:
+                        d_flags += 1
+                        findings.append({
+                            "category": "permissive_access",
+                            "severity": "CRITICAL",
+                            "kind": "unconditional",
+                            "file": str(docker_cfg),
+                            "line": 1,
+                            "directive": str(h),
+                            "detail": "Docker daemon exposes unauthenticated non-loopback TCP socket without tlsverify",
+                        })
+            insec_regs = d_obj.get("insecure-registries") if isinstance(d_obj, dict) else []
+            if insec_regs:
+                d_flags += 1
+                findings.append({
+                    "category": "fail_open_switches",
+                    "severity": "HIGH",
+                    "kind": "unconditional",
+                    "file": str(docker_cfg),
+                    "line": 1,
+                    "directive": f"insecure-registries={insec_regs}",
+                    "detail": "Docker daemon permits plaintext/unverified container registries",
+                })
+            signals["docker_defaults"] = (
+                ProbeSignal.flagged(f"{d_flags} Docker daemon insecure default(s)", d_flags)
+                if d_flags
+                else ProbeSignal.clean("Evaluated /etc/docker/daemon.json", 0)
+            )
+        except Exception as exc:
+            signals["docker_defaults"] = ProbeSignal.unassessable(f"Invalid JSON in /etc/docker/daemon.json: {exc}")
+
+    # 4. Nginx Weak TLS / Debug Token Leakage / Wildcard Credentialed CORS
+    nginx_cfg = _rpath("/etc/nginx/nginx.conf")
+    nginx_txt = _read_safe(nginx_cfg)
+    if nginx_txt is None:
+        signals["nginx_defaults"] = ProbeSignal.not_applicable("/etc/nginx/nginx.conf not present")
+    else:
+        nginx_drop = _read_dropin_texts(_rpath("/etc/nginx/conf.d"), ".conf")
+        merged_ng = nginx_txt + "\n" + nginx_drop
+        ng_flags = 0
+        if re.search(r"(?mi)^\s*ssl_protocols\s+[^;]*\b(?:SSLv2|SSLv3|TLSv1|TLSv1\.1)\b", merged_ng):
+            ng_flags += 1
+            findings.append({
+                "category": "weak_crypto",
+                "severity": "HIGH",
+                "kind": "unconditional",
+                "file": str(nginx_cfg),
+                "line": 1,
+                "directive": "ssl_protocols legacy",
+                "detail": "Nginx enables deprecated SSLv2/SSLv3/TLSv1.0/TLSv1.1 protocol versions",
+            })
+        if re.search(r"(?mi)^\s*server_tokens\s+on\s*;", nginx_txt):
+            if re.search(r"(?mi)^\s*server_tokens\s+off\s*;", nginx_drop):
+                refuted.append({
+                    "category": "debug_leakage",
+                    "file": str(nginx_cfg),
+                    "line": 1,
+                    "candidate": "server_tokens on;",
+                    "refuted": True,
+                    "refutation_reason": "Overridden by server_tokens off; in /etc/nginx/conf.d/",
+                })
+            else:
+                ng_flags += 1
+                findings.append({
+                    "category": "debug_leakage",
+                    "severity": "LOW",
+                    "kind": "unconditional",
+                    "file": str(nginx_cfg),
+                    "line": 1,
+                    "directive": "server_tokens on;",
+                    "detail": "Nginx leaks exact version banner in HTTP Server headers",
+                })
+        signals["nginx_defaults"] = (
+            ProbeSignal.flagged(f"{ng_flags} Nginx insecure default(s)", ng_flags)
+            if ng_flags
+            else ProbeSignal.clean("Evaluated nginx.conf + conf.d overrides", 0)
+        )
+
+    # 5. Environment / Service Default Files (Fallback Secrets, Fail-Open Switches, Debug Mode)
+    env_dirs = [_rpath("/etc/default"), _rpath("/etc/sysconfig")]
+    env_files_scanned = 0
+    env_flags = 0
+    fallback_secret_re = re.compile(
+        r"""^\s*(?:export\s+)?([A-Z0-9_]*(?:SECRET|JWT_KEY|API_KEY|SIGNING_KEY|PASSWORD|TOKEN)[A-Z0-9_]*)\s*=\s*(?:\$\{[A-Z0-9_]+:-(['"]?)([^'"}\s]+)\2\}|(['"]?)(changeme|secret|dev|default|admin123|password|test|insecure[-_a-z0-9]*)\4)\s*$""",
+        re.IGNORECASE,
+    )
+    fail_open_env_re = re.compile(
+        r"""^\s*(?:export\s+)?(REQUIRE_AUTH|AUTH_ENABLED|VERIFY_SSL|TLS_VERIFY)\s*=\s*['"]?(false|0|no|off)['"]?\s*$""",
+        re.IGNORECASE,
+    )
+    debug_env_re = re.compile(
+        r"""^\s*(?:export\s+)?(APP_DEBUG|FLASK_DEBUG|DJANGO_DEBUG|DEBUG)\s*=\s*['"]?(true|1|yes|on)['"]?\s*$""",
+        re.IGNORECASE,
+    )
+    for ed in env_dirs:
+        if not ed.is_dir():
+            continue
+        try:
+            for ef in sorted(ed.iterdir()):
+                if not ef.is_file() or ef.is_symlink():
+                    continue
+                etxt = _read_safe(ef)
+                if etxt is None:
+                    continue
+                env_files_scanned += 1
+                defined_keys: Dict[str, str] = {}
+                for ln in etxt.splitlines():
+                    s = ln.strip()
+                    if s and not s.startswith("#") and "=" in s:
+                        ek, ev = s.split("=", 1)
+                        defined_keys[ek.replace("export ", "").strip()] = ev.strip().strip("\"'")
+                for line_no, raw_ln in enumerate(etxt.splitlines(), 1):
+                    s = raw_ln.strip()
+                    if not s or s.startswith("#"):
+                        continue
+                    m_sec = fallback_secret_re.match(s)
+                    if m_sec:
+                        var_name = m_sec.group(1)
+                        is_configurable = "${" in s and ":-" in s
+                        override_val = defined_keys.get(var_name, "")
+                        if is_configurable and override_val and "${" not in override_val and len(override_val) >= 16:
+                            refuted.append({
+                                "category": "fallback_secrets",
+                                "file": str(ef),
+                                "line": line_no,
+                                "candidate": var_name,
+                                "refuted": True,
+                                "refutation_reason": f"Configurable fallback overridden in same file with >=16-char secret for {var_name}",
+                            })
+                        else:
+                            env_flags += 1
+                            findings.append({
+                                "category": "fallback_secrets",
+                                "severity": "CRITICAL",
+                                "kind": "configurable" if is_configurable else "unconditional",
+                                "file": str(ef),
+                                "line": line_no,
+                                "directive": f"{var_name}=<weak-or-fallback>",
+                                "detail": f"Weak or hardcoded fallback secret detected for {var_name}",
+                            })
+                        continue
+                    m_fo = fail_open_env_re.match(s)
+                    if m_fo:
+                        env_flags += 1
+                        findings.append({
+                            "category": "fail_open_switches",
+                            "severity": "HIGH",
+                            "kind": "unconditional",
+                            "file": str(ef),
+                            "line": line_no,
+                            "directive": f"{m_fo.group(1)}={m_fo.group(2)}",
+                            "detail": f"Security verification/authentication disabled via {m_fo.group(1)}",
+                        })
+                        continue
+                    m_dbg = debug_env_re.match(s)
+                    if m_dbg:
+                        env_flags += 1
+                        findings.append({
+                            "category": "debug_leakage",
+                            "severity": "MEDIUM",
+                            "kind": "unconditional",
+                            "file": str(ef),
+                            "line": line_no,
+                            "directive": f"{m_dbg.group(1)}={m_dbg.group(2)}",
+                            "detail": f"Production debug flag {m_dbg.group(1)} enabled in system service environment",
+                        })
+        except OSError:
+            pass
+    if env_files_scanned > 0:
+        signals["service_env_defaults"] = (
+            ProbeSignal.flagged(f"{env_flags} insecure default(s) across {env_files_scanned} service env file(s)", env_flags)
+            if env_flags
+            else ProbeSignal.clean(f"Scanned {env_files_scanned} service environment file(s)", env_files_scanned)
+        )
+    else:
+        signals["service_env_defaults"] = ProbeSignal.not_applicable("No /etc/default or /etc/sysconfig service files present")
+
+    coverage = summarize_probe_signals(signals)
+    return {
+        "status": "flagged" if findings else "clean",
+        "scannedRoot": str(root),
+        "totalFindings": len(findings),
+        "totalRefuted": len(refuted),
+        "findings": findings,
+        "refutedCandidates": refuted,
+        "signals": {k: v.to_dict() for k, v in signals.items()},
+        "coverage": coverage,
+    }
+
+
+# ==============================================================================
+# OFFLINE SUPPLY-CHAIN LOCKFILE & LIFECYCLE-HOOK AUDITOR (TRI-STATE SIGNAL MODEL)
+# ==============================================================================
+
+
+def _semver_tuple_simple(v: str) -> Optional[Tuple[int, ...]]:
+    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", str(v or ""))
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+
+
+def audit_supply_chain_lockfiles(
+    target_dir: Union[str, Path],
+    known_advisories: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Zero-egress deterministic supply-chain dependency auditor (npm, PyPI, Go, Rust):
+      - Reads exact resolved dependency versions from lockfiles (`package-lock.json`,
+        `npm-shrinkwrap.json`, `uv.lock`, `go.mod`, `Cargo.lock`) and distinguishes them
+        explicitly from manifest ranges (`package.json`, `pyproject.toml`, `requirements.txt`).
+      - Applies tri-state `ProbeSignal` (`assessed_clean`, `assessed_flagged`, `unassessable`,
+        `not_applicable`):
+          * Unavailable advisory DB or unpinned manifest version -> `unassessable` (never `clean`).
+          * Lifecycle install scripts (`preinstall`/`install`/`postinstall`) and `hasInstallScript`
+            flagged deterministically on npm; marked `not_applicable` on Go.
+          * Mutable/insecure dependency sources (`http://`, `@main`, `@master`, `*`, `latest`) flagged.
+          * Committed binary artifacts (`.exe`, `.dll`, `.so`, `.dylib`, `.node`) flagged.
+    """
+    root = Path(target_dir).resolve()
+    if not root.is_dir():
+        raise ValueError(f"Supply-chain target directory does not exist: {root}")
+
+    deps: List[Dict[str, Any]] = []
+    manifests_found: List[str] = []
+    unsupported_lockfiles: List[str] = []
+
+    for unsup in ("yarn.lock", "pnpm-lock.yaml", "poetry.lock"):
+        if (root / unsup).is_file():
+            unsupported_lockfiles.append(unsup)
+
+    # 1. npm: package-lock.json / npm-shrinkwrap.json / package.json
+    pkg_json_path = root / "package.json"
+    pkg_json_obj: Dict[str, Any] = {}
+    root_install_scripts: Dict[str, str] = {}
+    if pkg_json_path.is_file():
+        manifests_found.append("package.json")
+        try:
+            pkg_json_obj = json.loads(pkg_json_path.read_text(encoding="utf-8"))
+            scripts = pkg_json_obj.get("scripts") if isinstance(pkg_json_obj, dict) else {}
+            if isinstance(scripts, dict):
+                for sk in ("preinstall", "install", "postinstall", "prepare"):
+                    if sk in scripts and str(scripts[sk]).strip():
+                        root_install_scripts[sk] = str(scripts[sk]).strip()
+        except Exception:
+            pkg_json_obj = {}
+
+    npm_lock_path = (
+        root / "package-lock.json"
+        if (root / "package-lock.json").is_file()
+        else (root / "npm-shrinkwrap.json" if (root / "npm-shrinkwrap.json").is_file() else None)
+    )
+    npm_locked_map: Dict[str, Dict[str, Any]] = {}
+    if npm_lock_path is not None:
+        manifests_found.append(npm_lock_path.name)
+        try:
+            lock_obj = json.loads(npm_lock_path.read_text(encoding="utf-8"))
+            packages_sec = lock_obj.get("packages") if isinstance(lock_obj, dict) else None
+            if isinstance(packages_sec, dict):
+                for p_key, p_meta in packages_sec.items():
+                    if not p_key or not isinstance(p_meta, dict):
+                        continue
+                    norm_name = p_key.split("node_modules/")[-1].strip("/")
+                    if norm_name:
+                        npm_locked_map[norm_name] = {
+                            "version": str(p_meta.get("version") or "").strip() or None,
+                            "resolved": str(p_meta.get("resolved") or "").strip(),
+                            "has_install_script": bool(p_meta.get("hasInstallScript", False)),
+                        }
+            elif isinstance(lock_obj, dict) and isinstance(lock_obj.get("dependencies"), dict):
+                for d_name, d_meta in lock_obj["dependencies"].items():
+                    if isinstance(d_meta, dict):
+                        npm_locked_map[str(d_name)] = {
+                            "version": str(d_meta.get("version") or "").strip() or None,
+                            "resolved": str(d_meta.get("resolved") or "").strip(),
+                            "has_install_script": False,
+                        }
+        except Exception:
+            pass
+
+    if npm_locked_map:
+        for d_name, info in sorted(npm_locked_map.items()):
+            deps.append({
+                "ecosystem": "npm",
+                "name": d_name,
+                "version": info["version"],
+                "version_source": "lockfile" if info["version"] else "unresolved",
+                "resolved_url": info["resolved"],
+                "has_install_script": info["has_install_script"],
+                "raw_spec": info["version"] or "",
+            })
+    elif pkg_json_obj:
+        merged_npm_deps: Dict[str, str] = {}
+        for sec in ("dependencies", "devDependencies", "optionalDependencies"):
+            sec_d = pkg_json_obj.get(sec)
+            if isinstance(sec_d, dict):
+                for k, v in sec_d.items():
+                    merged_npm_deps[str(k)] = str(v).strip()
+        for d_name, spec in sorted(merged_npm_deps.items()):
+            exact = bool(re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z._-]+)?", spec))
+            deps.append({
+                "ecosystem": "npm",
+                "name": d_name,
+                "version": spec if exact else None,
+                "version_source": "manifest-pin" if exact else "unresolved",
+                "resolved_url": spec if ("://" in spec or spec.startswith("git+")) else "",
+                "has_install_script": None,
+                "raw_spec": spec,
+            })
+
+    # 2. Python: uv.lock / requirements*.txt / pyproject.toml
+    uv_lock = root / "uv.lock"
+    py_locked_found = False
+    if uv_lock.is_file():
+        manifests_found.append("uv.lock")
+        py_locked_found = True
+        raw_uv = uv_lock.read_text(encoding="utf-8", errors="replace")
+        for blk in raw_uv.split("[[package]]")[1:]:
+            m_n = re.search(r'(?m)^\s*name\s*=\s*"([^"]+)"', blk)
+            m_v = re.search(r'(?m)^\s*version\s*=\s*"([^"]+)"', blk)
+            if m_n:
+                deps.append({
+                    "ecosystem": "pypi",
+                    "name": m_n.group(1).strip().lower(),
+                    "version": m_v.group(1).strip() if m_v else None,
+                    "version_source": "lockfile" if m_v else "unresolved",
+                    "resolved_url": "",
+                    "has_install_script": None,
+                    "raw_spec": m_v.group(1).strip() if m_v else "",
+                })
+
+    for req_file in sorted(root.glob("requirements*.txt")):
+        if not req_file.is_file():
+            continue
+        manifests_found.append(req_file.name)
+        if py_locked_found:
+            continue
+        for raw_ln in req_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            ln = raw_ln.strip()
+            if not ln or ln.startswith(("#", "-")):
+                continue
+            m_pin = re.match(r"^([A-Za-z0-9_.-]+)\s*==\s*([^\s;#]+)", ln)
+            if m_pin:
+                deps.append({
+                    "ecosystem": "pypi",
+                    "name": m_pin.group(1).lower(),
+                    "version": m_pin.group(2),
+                    "version_source": "manifest-pin",
+                    "resolved_url": "",
+                    "has_install_script": None,
+                    "raw_spec": ln,
+                })
+            else:
+                m_any = re.match(r"^([A-Za-z0-9_.-]+)(.*)$", ln)
+                if m_any:
+                    deps.append({
+                        "ecosystem": "pypi",
+                        "name": m_any.group(1).lower(),
+                        "version": None,
+                        "version_source": "unresolved",
+                        "resolved_url": ln if "://" in ln else "",
+                        "has_install_script": None,
+                        "raw_spec": ln,
+                    })
+
+    # 3. Go: go.mod
+    go_mod = root / "go.mod"
+    if go_mod.is_file():
+        manifests_found.append("go.mod")
+        in_req = False
+        for raw_ln in go_mod.read_text(encoding="utf-8", errors="replace").splitlines():
+            ln = raw_ln.split("//", 1)[0].strip()
+            if not ln:
+                continue
+            if ln.startswith("require ("):
+                in_req = True
+                continue
+            if in_req and ln == ")":
+                in_req = False
+                continue
+            if ln.startswith("require "):
+                parts = ln[len("require "):].strip().split()
+                if len(parts) >= 2:
+                    deps.append({
+                        "ecosystem": "go",
+                        "name": parts[0],
+                        "version": parts[1].lstrip("v"),
+                        "version_source": "go-mod-minimum",
+                        "resolved_url": "",
+                        "has_install_script": False,
+                        "raw_spec": f"{parts[0]}@{parts[1]}",
+                    })
+            elif in_req:
+                parts = ln.split()
+                if len(parts) >= 2:
+                    deps.append({
+                        "ecosystem": "go",
+                        "name": parts[0],
+                        "version": parts[1].lstrip("v"),
+                        "version_source": "go-mod-minimum",
+                        "resolved_url": "",
+                        "has_install_script": False,
+                        "raw_spec": f"{parts[0]}@{parts[1]}",
+                    })
+
+    # 4. Rust: Cargo.lock
+    cargo_lock = root / "Cargo.lock"
+    if cargo_lock.is_file():
+        manifests_found.append("Cargo.lock")
+        raw_cl = cargo_lock.read_text(encoding="utf-8", errors="replace")
+        for blk in raw_cl.split("[[package]]")[1:]:
+            m_n = re.search(r'(?m)^\s*name\s*=\s*"([^"]+)"', blk)
+            m_v = re.search(r'(?m)^\s*version\s*=\s*"([^"]+)"', blk)
+            if m_n:
+                deps.append({
+                    "ecosystem": "crates",
+                    "name": m_n.group(1).strip(),
+                    "version": m_v.group(1).strip() if m_v else None,
+                    "version_source": "lockfile" if m_v else "unresolved",
+                    "resolved_url": "",
+                    "has_install_script": None,
+                    "raw_spec": m_v.group(1).strip() if m_v else "",
+                })
+
+    # Scan for committed binary artifacts (excluding node_modules / .git / .venv / target / dist)
+    skip_dirs = {".git", "node_modules", ".venv", "venv", "__pycache__", ".next", "target"}
+    binary_exts = {".exe", ".dll", ".so", ".dylib", ".node", ".pyc", ".class"}
+    committed_binaries: List[str] = []
+    for cur_root, dirnames, filenames in os.walk(str(root)):
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+        for fn in filenames:
+            ext = os.path.splitext(fn)[1].lower()
+            if ext in (".exe", ".dll", ".so", ".dylib", ".node") and ext in binary_exts:
+                rel_b = os.path.relpath(os.path.join(cur_root, fn), str(root)).replace("\\", "/")
+                committed_binaries.append(rel_b)
+                if len(committed_binaries) >= 50:
+                    break
+        if len(committed_binaries) >= 50:
+            break
+
+    # Build advisory index if provided
+    adv_index: Optional[Dict[str, List[Dict[str, Any]]]] = None
+    if known_advisories is not None:
+        adv_index = {}
+        for adv in known_advisories:
+            pkg_n = str(adv.get("package") or adv.get("name") or "").strip().lower()
+            if pkg_n:
+                adv_index.setdefault(pkg_n, []).append(adv)
+
+    dep_records: List[Dict[str, Any]] = []
+    aggregate_signals: Dict[str, ProbeSignal] = {}
+    flagged_findings: List[Dict[str, Any]] = []
+
+    suspicious_hook_re = re.compile(
+        r"\b(curl|wget|Invoke-WebRequest|bash|sh\s+-c|powershell|pwsh|nc|ncat|python[23]?\s+-c|node\s+-e|base64)\b",
+        re.IGNORECASE,
+    )
+    for hook_name, hook_cmd in root_install_scripts.items():
+        is_suspicious = bool(suspicious_hook_re.search(hook_cmd))
+        sev = "CRITICAL" if is_suspicious else "MEDIUM"
+        flagged_findings.append({
+            "criterion": "install_script",
+            "severity": sev,
+            "package": "(root package.json)",
+            "version": None,
+            "detail": f"Lifecycle script '{hook_name}' executes: {hook_cmd[:140]}",
+        })
+
+    for dep in deps:
+        d_name = dep["name"]
+        d_eco = dep["ecosystem"]
+        d_ver = dep["version"]
+        v_src = dep["version_source"]
+        raw_spec = str(dep.get("raw_spec") or "")
+        res_url = str(dep.get("resolved_url") or "")
+
+        # Criterion A: Version-matched advisories
+        if adv_index is None:
+            sig_adv = ProbeSignal.unassessable("No offline advisory catalog loaded for version matching")
+        elif not d_ver or v_src == "unresolved":
+            sig_adv = ProbeSignal.unassessable(f"Unpinned manifest range '{raw_spec}' without lockfile resolution")
+        else:
+            pkg_advs = adv_index.get(d_name.lower(), [])
+            matched_cves: List[str] = []
+            dep_tup = _semver_tuple_simple(d_ver)
+            for pa in pkg_advs:
+                fixed_v = str(pa.get("fixed_version") or pa.get("fixedIn") or "").strip()
+                fix_tup = _semver_tuple_simple(fixed_v)
+                cve_lbl = str(pa.get("cve_id") or pa.get("id") or "ADVISORY")
+                if dep_tup and fix_tup and dep_tup < fix_tup:
+                    matched_cves.append(f"{cve_lbl} (< {fixed_v})")
+                elif str(pa.get("affected_version") or "") == d_ver:
+                    matched_cves.append(cve_lbl)
+            if matched_cves:
+                sig_adv = ProbeSignal.flagged(f"Matches {len(matched_cves)} advisory(s): {', '.join(matched_cves)}", matched_cves)
+                flagged_findings.append({
+                    "criterion": "advisories",
+                    "severity": "HIGH",
+                    "package": d_name,
+                    "ecosystem": d_eco,
+                    "version": d_ver,
+                    "version_source": v_src,
+                    "detail": sig_adv.detail,
+                })
+            else:
+                sig_adv = ProbeSignal.clean(f"Checked {d_ver} ({v_src}) against {len(adv_index)} advisory package entries", 0)
+
+        # Criterion B: Install-time script execution
+        if d_eco == "go":
+            sig_inst = ProbeSignal.not_applicable("Go modules do not execute install-time lifecycle scripts")
+        elif dep["has_install_script"] is True:
+            sig_inst = ProbeSignal.flagged("npm lockfile declares hasInstallScript=true", True)
+            flagged_findings.append({
+                "criterion": "install_script",
+                "severity": "MEDIUM",
+                "package": d_name,
+                "ecosystem": d_eco,
+                "version": d_ver,
+                "version_source": v_src,
+                "detail": "Dependency executes lifecycle install scripts during npm install/ci",
+            })
+        elif dep["has_install_script"] is False:
+            sig_inst = ProbeSignal.clean("Lockfile confirms zero install-time lifecycle scripts", False)
+        else:
+            sig_inst = ProbeSignal.unassessable(f"{d_eco} manifest/lockfile does not expose install-script metadata")
+
+        # Criterion C: Pinning & transport integrity
+        is_insecure_http = res_url.lower().startswith("http://") or "http://" in raw_spec.lower()
+        is_mutable_ref = raw_spec.strip().lower() in ("*", "latest") or any(
+            g in raw_spec.lower() for g in ("#main", "#master", "@main", "@master", "@HEAD")
+        )
+        if is_insecure_http or is_mutable_ref:
+            why_mut = "Insecure plaintext HTTP source" if is_insecure_http else f"Mutable unpinned ref '{raw_spec}'"
+            sig_pin = ProbeSignal.flagged(why_mut, raw_spec or res_url)
+            flagged_findings.append({
+                "criterion": "mutable_or_insecure_source",
+                "severity": "HIGH" if is_insecure_http else "MEDIUM",
+                "package": d_name,
+                "ecosystem": d_eco,
+                "version": d_ver,
+                "version_source": v_src,
+                "detail": why_mut,
+            })
+        elif v_src in ("lockfile", "manifest-pin", "go-mod-minimum"):
+            sig_pin = ProbeSignal.clean(f"Resolved via {v_src}", d_ver)
+        else:
+            sig_pin = ProbeSignal.flagged(f"Unpinned floating version specifier '{raw_spec}'", raw_spec)
+
+        dep_records.append({
+            "ecosystem": d_eco,
+            "name": d_name,
+            "version": d_ver,
+            "versionSource": v_src,
+            "signals": {
+                "advisories": sig_adv.to_dict(),
+                "install_script": sig_inst.to_dict(),
+                "source_integrity": sig_pin.to_dict(),
+            },
+        })
+        aggregate_signals[f"{d_eco}:{d_name}:advisories"] = sig_adv
+        aggregate_signals[f"{d_eco}:{d_name}:install_script"] = sig_inst
+        aggregate_signals[f"{d_eco}:{d_name}:source_integrity"] = sig_pin
+
+    if committed_binaries:
+        sig_bin = ProbeSignal.flagged(
+            f"Found {len(committed_binaries)} unreviewable binary artifact(s) in tree",
+            committed_binaries[:10],
+        )
+        for cb in committed_binaries[:10]:
+            flagged_findings.append({
+                "criterion": "binary_artifacts",
+                "severity": "HIGH",
+                "package": cb,
+                "ecosystem": "repository",
+                "version": None,
+                "detail": f"Opaque compiled binary artifact committed in project tree: {cb}",
+            })
+    else:
+        sig_bin = ProbeSignal.clean("Zero opaque binary artifacts found in project tree", 0)
+    aggregate_signals["repo:binary_artifacts"] = sig_bin
+
+    if not manifests_found:
+        return {
+            "status": "unassessable",
+            "targetDir": str(root),
+            "manifestsFound": [],
+            "unsupportedLockfiles": unsupported_lockfiles,
+            "dependenciesAssessed": 0,
+            "totalFindings": len(flagged_findings),
+            "findings": flagged_findings,
+            "dependencies": [],
+            "coverage": summarize_probe_signals({
+                "manifests": ProbeSignal.unassessable("No supported dependency manifests or lockfiles found in target directory"),
+                "repo:binary_artifacts": sig_bin,
+            }),
+        }
+
+    return {
+        "status": "flagged" if flagged_findings else "clean",
+        "targetDir": str(root),
+        "manifestsFound": manifests_found,
+        "unsupportedLockfiles": unsupported_lockfiles,
+        "rootInstallScripts": root_install_scripts,
+        "committedBinaries": committed_binaries,
+        "dependenciesAssessed": len(dep_records),
+        "totalFindings": len(flagged_findings),
+        "findings": flagged_findings,
+        "dependencies": dep_records,
+        "coverage": summarize_probe_signals(aggregate_signals),
+    }

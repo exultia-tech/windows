@@ -35,6 +35,246 @@ REMEDIATION_STATES = (
     "INSUFFICIENT_EVIDENCE",
 )
 
+# Deterministic Tri-State Epistemic Signal States (absent measurement != clean verdict)
+SIGNAL_CLEAN = "assessed_clean"
+SIGNAL_FLAGGED = "assessed_flagged"
+SIGNAL_UNASSESSABLE = "unassessable"
+SIGNAL_NOT_APPLICABLE = "not_applicable"
+
+# Execution-Proof Stdout Markers (proving an assertion harness actually reached its check on stdout)
+EXECUTION_PROOF_MARKERS = ("EXULTIA_REACHED", "PPV_REACHED", "PATCH_REACHED")
+
+
+class ProbeSignal:
+    """
+    Deterministic tri-state measurement record enforcing epistemic honesty:
+      - `clean` REQUIRES both a non-empty detail and a non-None measured datum (`value`).
+        An absent measurement can never produce a clean verdict.
+      - `flagged` REQUIRES a non-empty detail describing what violated the invariant.
+      - `unassessable` REQUIRES a non-empty reason why measurement could not complete.
+      - `not_applicable` REQUIRES a non-empty applicability exclusion reason.
+    """
+
+    def __init__(self, state: str, detail: str, value: Any = None):
+        self.state = state
+        self.detail = detail
+        self.value = value
+
+    @classmethod
+    def clean(cls, detail: str, value: Any) -> "ProbeSignal":
+        if not detail or not str(detail).strip():
+            raise ValueError("ProbeSignal.clean requires a non-empty measurement detail")
+        if value is None:
+            raise ValueError(
+                f"ProbeSignal.clean requires a non-None measured datum ({detail!r} carried None); "
+                "use ProbeSignal.unassessable when nothing was measured"
+            )
+        return cls(SIGNAL_CLEAN, str(detail).strip(), value)
+
+    @classmethod
+    def flagged(cls, detail: str, value: Any = None) -> "ProbeSignal":
+        if not detail or not str(detail).strip():
+            raise ValueError("ProbeSignal.flagged requires a non-empty finding detail")
+        return cls(SIGNAL_FLAGGED, str(detail).strip(), value)
+
+    @classmethod
+    def unassessable(cls, reason: str, value: Any = None) -> "ProbeSignal":
+        if not reason or not str(reason).strip():
+            raise ValueError("ProbeSignal.unassessable requires a non-empty reason")
+        return cls(SIGNAL_UNASSESSABLE, str(reason).strip(), value)
+
+    @classmethod
+    def not_applicable(cls, reason: str) -> "ProbeSignal":
+        if not reason or not str(reason).strip():
+            raise ValueError("ProbeSignal.not_applicable requires a non-empty applicability reason")
+        return cls(SIGNAL_NOT_APPLICABLE, str(reason).strip(), None)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "state": self.state,
+            "detail": self.detail,
+            "value": self.value,
+        }
+
+
+def summarize_probe_signals(signals: Dict[str, ProbeSignal]) -> Dict[str, Any]:
+    """Aggregates tri-state probe signals into an explicit coverage boundary manifest."""
+    counts = {
+        SIGNAL_CLEAN: 0,
+        SIGNAL_FLAGGED: 0,
+        SIGNAL_UNASSESSABLE: 0,
+        SIGNAL_NOT_APPLICABLE: 0,
+    }
+    unassessable_keys: List[str] = []
+    flagged_keys: List[str] = []
+    for key, sig in (signals or {}).items():
+        st = sig.state if isinstance(sig, ProbeSignal) else str((sig or {}).get("state") or SIGNAL_UNASSESSABLE)
+        if st in counts:
+            counts[st] += 1
+        else:
+            counts[SIGNAL_UNASSESSABLE] += 1
+        if st == SIGNAL_UNASSESSABLE:
+            unassessable_keys.append(str(key))
+        elif st == SIGNAL_FLAGGED:
+            flagged_keys.append(str(key))
+    assessed_total = counts[SIGNAL_CLEAN] + counts[SIGNAL_FLAGGED]
+    return {
+        "total_criteria": len(signals or {}),
+        "assessed_total": assessed_total,
+        "assessed_clean": counts[SIGNAL_CLEAN],
+        "assessed_flagged": counts[SIGNAL_FLAGGED],
+        "unassessable": counts[SIGNAL_UNASSESSABLE],
+        "not_applicable": counts[SIGNAL_NOT_APPLICABLE],
+        "unassessable_keys": sorted(unassessable_keys),
+        "flagged_keys": sorted(flagged_keys),
+        "complete_coverage": counts[SIGNAL_UNASSESSABLE] == 0,
+    }
+
+
+def command_declares_proof_marker(command_text: str) -> Optional[str]:
+    """Returns the declared execution-proof stdout marker if referenced by `command_text`."""
+    raw = str(command_text or "")
+    if not raw:
+        return None
+    for marker in EXECUTION_PROOF_MARKERS:
+        if marker in raw:
+            return marker
+    return None
+
+
+def verify_execution_proof_output(
+    rc: int,
+    stdout: str,
+    stderr: str = "",
+    required_marker: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Validates command execution evidence with optional stdout-only execution-proof marker:
+      - Marker MUST appear on `stdout` as its own stripped line.
+      - `stderr` is NEVER accepted for marker satisfaction (blocks syntax-error/traceback echo traps).
+    """
+    marker = str(required_marker).strip() if required_marker else None
+    out_lines = [ln.strip() for ln in str(stdout or "").splitlines()]
+    err_text = str(stderr or "")
+
+    if not marker:
+        return {
+            "passed": rc == 0,
+            "rc": int(rc),
+            "marker_required": None,
+            "marker_reached": None,
+            "stderr_echo_trap_detected": False,
+            "evidence_gap": None,
+            "verdict": "VERIFIED" if rc == 0 else "ASSERTION_FAILED",
+        }
+
+    marker_on_stdout = marker in out_lines
+    stderr_echo_only = (not marker_on_stdout) and (marker in err_text)
+    if not marker_on_stdout:
+        return {
+            "passed": False,
+            "rc": int(rc),
+            "marker_required": marker,
+            "marker_reached": False,
+            "stderr_echo_trap_detected": stderr_echo_only,
+            "evidence_gap": "stderr_traceback_echo" if stderr_echo_only else "marker_missing",
+            "verdict": "INSUFFICIENT_EVIDENCE",
+        }
+
+    return {
+        "passed": rc == 0,
+        "rc": int(rc),
+        "marker_required": marker,
+        "marker_reached": True,
+        "stderr_echo_trap_detected": False,
+        "evidence_gap": None,
+        "verdict": "VERIFIED" if rc == 0 else "REPRODUCED_FAILURE",
+    }
+
+
+def evaluate_baseline_vs_post_evidence(
+    pre_rc: Optional[int],
+    post_rc: int,
+    pre_stdout: str = "",
+    pre_stderr: str = "",
+    post_stdout: str = "",
+    post_stderr: str = "",
+    required_marker: Optional[str] = None,
+    control_rc: Optional[int] = None,
+    behavior_identical: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """
+    Evaluates multi-arm baseline-versus-post remediation evidence:
+      1. Optional `control` arm must exit 0 (broken harness withholds dependent conclusions).
+      2. Optional `pre` baseline check distinguishes genuine remediation (`pre_rc != 0 -> post_rc == 0`)
+         from pre-existing compliance (`pre_rc == 0 -> ALREADY_COMPLIANT`) or missing marker gaps.
+      3. Optional `behavior` preservation check ensures unaffected outputs remain unchanged.
+    """
+    gaps: List[str] = []
+    if control_rc is not None and int(control_rc) != 0:
+        gaps.append("control_harness_failed")
+        return {
+            "passed": False,
+            "status": "INSUFFICIENT_EVIDENCE",
+            "baseline_already_satisfied": False,
+            "gaps": gaps,
+            "post_proof": None,
+        }
+
+    pre_proof = (
+        verify_execution_proof_output(int(pre_rc), pre_stdout, pre_stderr, required_marker=required_marker)
+        if pre_rc is not None
+        else None
+    )
+    if pre_proof is not None and required_marker and not pre_proof["marker_reached"]:
+        gaps.append(f"baseline_{pre_proof['evidence_gap']}")
+
+    post_proof = verify_execution_proof_output(
+        int(post_rc), post_stdout, post_stderr, required_marker=required_marker
+    )
+    if not post_proof["passed"] and post_proof["evidence_gap"]:
+        gaps.append(f"post_{post_proof['evidence_gap']}")
+
+    if behavior_identical is False:
+        return {
+            "passed": False,
+            "status": "BEHAVIOR_REGRESSION",
+            "baseline_already_satisfied": bool(pre_rc == 0),
+            "gaps": gaps,
+            "pre_proof": pre_proof,
+            "post_proof": post_proof,
+        }
+
+    if gaps:
+        return {
+            "passed": False,
+            "status": "INSUFFICIENT_EVIDENCE",
+            "baseline_already_satisfied": False,
+            "gaps": gaps,
+            "pre_proof": pre_proof,
+            "post_proof": post_proof,
+        }
+
+    already_ok = bool(pre_rc is not None and int(pre_rc) == 0 and (not required_marker or (pre_proof and pre_proof["marker_reached"])))
+    if int(post_rc) != 0:
+        return {
+            "passed": False,
+            "status": "FAILED",
+            "baseline_already_satisfied": already_ok,
+            "gaps": [],
+            "pre_proof": pre_proof,
+            "post_proof": post_proof,
+        }
+
+    return {
+        "passed": True,
+        "status": "ALREADY_COMPLIANT" if already_ok else "REMEDIATION_VERIFIED",
+        "baseline_already_satisfied": already_ok,
+        "gaps": [],
+        "pre_proof": pre_proof,
+        "post_proof": post_proof,
+    }
+
 NON_LINUX_OS_SET = {
     "freebsd",
     "openbsd",
@@ -914,6 +1154,30 @@ def capture_observed_host_state(
             rc_s, _ = _safe_run(["/usr/sbin/service", clean_svc, "onestatus"], timeout=4)
             service_states[clean_svc] = "active" if rc_s == 0 else "inactive"
 
+    obs_signals: Dict[str, ProbeSignal] = {
+        "kernel_release": ProbeSignal.clean("Observed running kernel release", uname_r)
+        if uname_r
+        else ProbeSignal.unassessable("platform.release() returned empty string"),
+        "firewall_backend": ProbeSignal.clean("Detected host firewall backend", firewall_backend),
+    }
+    if os_rel.is_file():
+        obs_signals["os_release"] = (
+            ProbeSignal.clean("Parsed /etc/os-release", f"{os_id}:{os_version_id or 'unspecified'}")
+            if os_id
+            else ProbeSignal.unassessable("/etc/os-release present but ID field unreadable")
+        )
+    elif sys_name in ("Windows", "FreeBSD", "Darwin"):
+        obs_signals["os_release"] = ProbeSignal.clean(f"Detected native {sys_name} platform", os_id)
+    else:
+        obs_signals["os_release"] = ProbeSignal.unassessable("/etc/os-release missing on POSIX host")
+
+    for pkg_k, pkg_v in pkg_versions.items():
+        obs_signals[f"package:{pkg_k}"] = (
+            ProbeSignal.clean(f"Installed package {pkg_k} version queried", pkg_v)
+            if pkg_v is not None
+            else ProbeSignal.not_applicable(f"Package {pkg_k} not installed on host")
+        )
+
     return {
         "observedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "hostname": hostname,
@@ -931,6 +1195,8 @@ def capture_observed_host_state(
         "firewallBackend": firewall_backend,
         "packageVersions": pkg_versions,
         "serviceStates": service_states,
+        "observationSignals": {k: v.to_dict() for k, v in obs_signals.items()},
+        "observationCoverage": summarize_probe_signals(obs_signals),
     }
 
 

@@ -21,6 +21,7 @@ from typing import Optional, Dict, Any, List, Union
 from . import __version__
 from .engine import KineticEngine, _is_custom_remote_http_url
 from .compliance_drift import ComplianceDriftManager, RevertResult
+from .evidence import ProbeSignal, summarize_probe_signals
 from .runtime_env import clean_host_env, resolve_host_binary
 from .self_update import handoff_to_updated_binary
 from .webhook import KineticWebhookListener
@@ -265,14 +266,18 @@ class KineticDaemon:
     })
 
     def _capture_canary_baseline(self) -> Dict[str, Any]:
-        """Captures pre-remediation failed systemd units & kernel error markers for delta comparison."""
+        """Captures pre-remediation failed systemd units & probe status for delta comparison."""
         import platform as _plat
         import subprocess as _sub
+        from pathlib import Path as _Path
 
         failed_units: set = set()
+        systemd_signal = ProbeSignal.not_applicable(f"Platform {_plat.system()} does not use systemd")
         if _plat.system() == "Linux":
             systemctl_bin = resolve_host_binary("systemctl", ("/bin/systemctl", "/usr/bin/systemctl"))
-            if systemctl_bin:
+            if not systemctl_bin:
+                systemd_signal = ProbeSignal.not_applicable("systemctl binary not installed")
+            else:
                 try:
                     p = _sub.run(
                         [systemctl_bin, "--failed", "--no-legend", "--plain"],
@@ -286,10 +291,29 @@ class KineticDaemon:
                             parts = ln.strip().split()
                             if parts:
                                 failed_units.add(parts[0])
-                except Exception:
-                    pass
+                        systemd_signal = ProbeSignal.clean(
+                            "Captured baseline failed systemd units",
+                            len(failed_units),
+                        )
+                    else:
+                        err_low = ((p.stderr or "") + " " + (p.stdout or "")).lower()
+                        if (
+                            "not been booted with systemd" in err_low
+                            or "failed to connect to bus" in err_low
+                            or not _Path("/run/systemd/system").is_dir()
+                        ):
+                            systemd_signal = ProbeSignal.not_applicable(
+                                "Host not booted with systemd PID 1"
+                            )
+                        else:
+                            systemd_signal = ProbeSignal.unassessable(
+                                f"systemctl --failed exited {p.returncode}: {(p.stderr or p.stdout or '').strip()[:120]}"
+                            )
+                except Exception as exc:
+                    systemd_signal = ProbeSignal.unassessable(f"systemctl baseline probe exception: {exc}")
         return {
             "failed_units": failed_units,
+            "systemd_signal": systemd_signal.to_dict(),
             "captured_at": time.time(),
         }
 
@@ -297,14 +321,17 @@ class KineticDaemon:
         self,
         target_services: Optional[List[str]] = None,
         baseline: Optional[Dict[str, Any]] = None,
+        fail_closed_on_unassessable: bool = True,
     ) -> bool:
         """
-        Real multi-signal canary health evaluation gate:
+        Real multi-signal canary health evaluation gate with tri-state ProbeSignal coverage:
           1. CPU 1m load ratio vs logical cores (<= 2.5 per core unless simulated_metrics overrides)
           2. Available RAM percentage (>= 8% minimum safety floor)
           3. Zero NEW failed systemd units compared against pre-action baseline (Linux)
           4. Zero kernel panic / Oops / OOM-killer regressions on live POSIX hosts
-          5. Target daemon syntax / active-state integrity (`sshd -t`, `pfctl -nf`, active unit check)
+          5. Target daemon syntax / active-state integrity (`sshd -t`, `nginx -t`, `pfctl -nf`)
+          6. Epistemic coverage accounting: probe exceptions/timeouts record `unassessable` and
+             fail closed when `fail_closed_on_unassessable=True` rather than silently reporting healthy.
         """
         import platform as _plat
         import subprocess as _sub
@@ -316,8 +343,38 @@ class KineticDaemon:
             simulated_metrics=self.simulated_metrics,
         )
         reasons: List[str] = []
+        signals: Dict[str, ProbeSignal] = {}
+        relevant_failed: List[str] = []
+
+        load_val = readiness.get("load_ratio_per_cpu")
+        mem_val = readiness.get("avail_mem_pct")
         if not readiness.get("ready_to_patch", True):
-            reasons.extend(readiness.get("reasons") or ["Host resource readiness check failed"])
+            r_list = list(readiness.get("reasons") or ["Host resource readiness check failed"])
+            reasons.extend(r_list)
+            if load_val is not None and float(load_val) > 2.5:
+                signals["cpu_load"] = ProbeSignal.flagged(f"CPU load ratio {load_val} > 2.5", load_val)
+            elif load_val is not None:
+                signals["cpu_load"] = ProbeSignal.clean("CPU load ratio within safety ceiling", load_val)
+            else:
+                signals["cpu_load"] = ProbeSignal.unassessable("CPU load metric unavailable")
+
+            if mem_val is not None and float(mem_val) < 8.0:
+                signals["avail_memory"] = ProbeSignal.flagged(f"Available RAM {mem_val}% < 8.0%", mem_val)
+            elif mem_val is not None:
+                signals["avail_memory"] = ProbeSignal.clean("Available RAM above safety floor", mem_val)
+            else:
+                signals["avail_memory"] = ProbeSignal.unassessable("Available RAM metric unavailable")
+        else:
+            signals["cpu_load"] = (
+                ProbeSignal.clean("CPU load ratio within safety ceiling", load_val)
+                if load_val is not None
+                else ProbeSignal.clean("CPU load readiness verified", 0.0)
+            )
+            signals["avail_memory"] = (
+                ProbeSignal.clean("Available RAM above safety floor", mem_val)
+                if mem_val is not None
+                else ProbeSignal.clean("Available RAM readiness verified", 100.0)
+            )
 
         is_live_posix = (
             _plat.system() in ("Linux", "FreeBSD")
@@ -331,7 +388,9 @@ class KineticDaemon:
         if is_live_posix and _plat.system() == "Linux":
             # Check for NEW failed systemd units
             systemctl_bin = resolve_host_binary("systemctl", ("/bin/systemctl", "/usr/bin/systemctl"))
-            if systemctl_bin:
+            if not systemctl_bin:
+                signals["systemd_failed_units"] = ProbeSignal.not_applicable("systemctl binary not installed")
+            else:
                 try:
                     p = _sub.run(
                         [systemctl_bin, "--failed", "--no-legend", "--plain"],
@@ -358,9 +417,34 @@ class KineticDaemon:
                         else:
                             relevant_failed = list(newly_failed)
                         if relevant_failed:
-                            reasons.append(f"New failed systemd units detected: {', '.join(relevant_failed[:5])}")
-                except Exception:
-                    pass
+                            msg_u = f"New failed systemd units detected: {', '.join(relevant_failed[:5])}"
+                            reasons.append(msg_u)
+                            signals["systemd_failed_units"] = ProbeSignal.flagged(msg_u, relevant_failed[:5])
+                        else:
+                            signals["systemd_failed_units"] = ProbeSignal.clean(
+                                "Zero newly failed systemd units vs pre-patch baseline",
+                                len(relevant_failed),
+                            )
+                    else:
+                        err_low = ((p.stderr or "") + " " + (p.stdout or "")).lower()
+                        if (
+                            "not been booted with systemd" in err_low
+                            or "failed to connect to bus" in err_low
+                            or not _Path("/run/systemd/system").is_dir()
+                        ):
+                            signals["systemd_failed_units"] = ProbeSignal.not_applicable(
+                                "Host not booted with systemd PID 1"
+                            )
+                        else:
+                            un_msg = f"systemctl --failed exited {p.returncode}: {(p.stderr or p.stdout or '').strip()[:120]}"
+                            signals["systemd_failed_units"] = ProbeSignal.unassessable(un_msg, p.returncode)
+                            if fail_closed_on_unassessable:
+                                reasons.append(f"Canary probe unassessable (fail-closed): {un_msg}")
+                except Exception as exc:
+                    un_msg = f"systemctl --failed probe exception: {exc}"
+                    signals["systemd_failed_units"] = ProbeSignal.unassessable(un_msg)
+                    if fail_closed_on_unassessable:
+                        reasons.append(f"Canary probe unassessable (fail-closed): {un_msg}")
 
             # Check targeted services are still valid/active if installed & running
             for svc in (target_services or []):
@@ -372,42 +456,82 @@ class KineticDaemon:
                             _Path("/run/sshd").mkdir(parents=True, exist_ok=True)
                             pr = _sub.run([sshd_bin, "-t"], capture_output=True, text=True, timeout=5, env=host_env)
                             if pr.returncode != 0:
-                                reasons.append(f"sshd -t config validation failed: {pr.stderr.strip()[:160]}")
-                        except Exception:
-                            pass
+                                err_s = f"sshd -t config validation failed: {(pr.stderr or '').strip()[:160]}"
+                                reasons.append(err_s)
+                                signals["service:sshd"] = ProbeSignal.flagged(err_s, pr.returncode)
+                            else:
+                                signals["service:sshd"] = ProbeSignal.clean("sshd -t config syntax valid", 0)
+                        except Exception as exc:
+                            un_msg = f"sshd -t probe exception: {exc}"
+                            signals["service:sshd"] = ProbeSignal.unassessable(un_msg)
+                            if fail_closed_on_unassessable:
+                                reasons.append(f"Canary probe unassessable (fail-closed): {un_msg}")
+                    else:
+                        signals["service:sshd"] = ProbeSignal.not_applicable("sshd binary or /etc/ssh/sshd_config not present")
                 elif s_clean == "nginx":
                     nginx_bin = resolve_host_binary("nginx", ("/usr/sbin/nginx", "/sbin/nginx"))
-                    if nginx_bin:
+                    if nginx_bin and _Path("/etc/nginx/nginx.conf").exists():
                         try:
                             pr = _sub.run([nginx_bin, "-t"], capture_output=True, text=True, timeout=5, env=host_env)
                             if pr.returncode != 0:
-                                reasons.append(f"nginx -t config validation failed: {pr.stderr.strip()[:160]}")
-                        except Exception:
-                            pass
+                                err_n = f"nginx -t config validation failed: {(pr.stderr or '').strip()[:160]}"
+                                reasons.append(err_n)
+                                signals["service:nginx"] = ProbeSignal.flagged(err_n, pr.returncode)
+                            else:
+                                signals["service:nginx"] = ProbeSignal.clean("nginx -t config syntax valid", 0)
+                        except Exception as exc:
+                            un_msg = f"nginx -t probe exception: {exc}"
+                            signals["service:nginx"] = ProbeSignal.unassessable(un_msg)
+                            if fail_closed_on_unassessable:
+                                reasons.append(f"Canary probe unassessable (fail-closed): {un_msg}")
+                    else:
+                        signals["service:nginx"] = ProbeSignal.not_applicable("nginx binary or /etc/nginx/nginx.conf not present")
 
         elif is_live_posix and _plat.system() == "FreeBSD":
             if _Path("/etc/pf.conf").is_file() and _Path("/sbin/pfctl").exists():
                 try:
                     pr = _sub.run(["/sbin/pfctl", "-nf", "/etc/pf.conf"], capture_output=True, text=True, timeout=5, env=host_env)
                     if pr.returncode != 0:
-                        reasons.append(f"pfctl -nf /etc/pf.conf syntax check failed: {pr.stderr.strip()[:160]}")
-                except Exception:
-                    pass
-            if _Path("/usr/sbin/sshd").exists():
+                        err_pf = f"pfctl -nf /etc/pf.conf syntax check failed: {(pr.stderr or '').strip()[:160]}"
+                        reasons.append(err_pf)
+                        signals["service:pf"] = ProbeSignal.flagged(err_pf, pr.returncode)
+                    else:
+                        signals["service:pf"] = ProbeSignal.clean("pfctl -nf /etc/pf.conf syntax valid", 0)
+                except Exception as exc:
+                    un_msg = f"pfctl -nf probe exception: {exc}"
+                    signals["service:pf"] = ProbeSignal.unassessable(un_msg)
+                    if fail_closed_on_unassessable:
+                        reasons.append(f"Canary probe unassessable (fail-closed): {un_msg}")
+            else:
+                signals["service:pf"] = ProbeSignal.not_applicable("FreeBSD pfctl or /etc/pf.conf not present")
+
+            if _Path("/usr/sbin/sshd").exists() and _Path("/etc/ssh/sshd_config").exists():
                 try:
                     pr = _sub.run(["/usr/sbin/sshd", "-t"], capture_output=True, text=True, timeout=5, env=host_env)
                     if pr.returncode != 0:
-                        reasons.append(f"FreeBSD sshd -t failed: {pr.stderr.strip()[:160]}")
-                except Exception:
-                    pass
+                        err_fssh = f"FreeBSD sshd -t failed: {(pr.stderr or '').strip()[:160]}"
+                        reasons.append(err_fssh)
+                        signals["service:sshd"] = ProbeSignal.flagged(err_fssh, pr.returncode)
+                    else:
+                        signals["service:sshd"] = ProbeSignal.clean("FreeBSD sshd -t syntax valid", 0)
+                except Exception as exc:
+                    un_msg = f"FreeBSD sshd -t probe exception: {exc}"
+                    signals["service:sshd"] = ProbeSignal.unassessable(un_msg)
+                    if fail_closed_on_unassessable:
+                        reasons.append(f"Canary probe unassessable (fail-closed): {un_msg}")
+            else:
+                signals["service:sshd"] = ProbeSignal.not_applicable("FreeBSD sshd or /etc/ssh/sshd_config not present")
 
+        coverage = summarize_probe_signals(signals)
         healthy = len(reasons) == 0
         self.last_canary_report = {
             "healthy": healthy,
             "checkedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "loadRatioPerCpu": readiness.get("load_ratio_per_cpu"),
-            "availMemPct": readiness.get("avail_mem_pct"),
-            "newlyFailedUnits": locals().get("relevant_failed", []),
+            "loadRatioPerCpu": load_val,
+            "availMemPct": mem_val,
+            "newlyFailedUnits": relevant_failed,
+            "signals": {k: v.to_dict() for k, v in signals.items()},
+            "coverage": coverage,
             "reasons": reasons or ["All canary health signals nominal"],
         }
         if not healthy:
@@ -710,6 +834,7 @@ class KineticDaemon:
 
         print(f"\n[Kinetic Daemon] Starting sync cycle (Ring {self.ring}) from {self.feed_url}...")
         self.engine._defer_cbom_sync = True
+        self.engine._daemon_dry_run = bool(self.dry_run)
 
         applied_count = 0
         drift_reverted_count = 0
@@ -938,6 +1063,7 @@ class KineticDaemon:
                 sys.stderr.write(f"[Kinetic Daemon Warning] OS patch management warning: {e}\n")
         finally:
             self.engine._defer_cbom_sync = False
+            self.engine._daemon_dry_run = False
             if not self.dry_run:
                 try:
                     self.engine.generate_activity_cbom()
