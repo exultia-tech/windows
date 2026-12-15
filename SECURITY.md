@@ -4,8 +4,7 @@
 
 Exultia Technologies, PBC welcomes responsible security research across our source-available local host daemon (`exultia` / `exultia.exe` / `xul`) and our hosted services.
 
-- **Primary Security Contact:** `security@exultia.tech`
-- **General / Operations Contact:** `info@exultia.tech`
+- **Security & Operations Contact:** `info@exultia.tech`
 - **Advisory & Provenance Root Key:** `https://exultia.tech/api/provenance/key` (`697387a02d023e171b2fc82d4d8b2cc2264816278caec71b191edad5fa570853`)
 
 Please include:

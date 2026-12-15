@@ -52,4 +52,4 @@ There are **zero hardcoded private signing keys, zero secrets, zero internal inf
 
 - **Live GitHub Actions Proofs:** All automated SLSA L2 DSSE release checks, reproducible from-source Linux & Windows builds, and 4-distro 9-gate OS verification runs execute centrally in [`exultia-tech/demo/actions`](https://github.com/exultia-tech/demo/actions).
 - **Local Verification & Build:** See [BUILDING.md](BUILDING.md) to verify live SLSA L2 DSSE release attestations (`python scripts/verify-release-attestation.py`) and build `dist\exultia.exe` deterministically from source (`.\scripts\build-reproducible-windows.ps1 -VerifyDeterminism`).
-- See [SECURITY.md](SECURITY.md) for coordinated vulnerability disclosure (`security@exultia.tech`).
+- See [SECURITY.md](SECURITY.md) for coordinated vulnerability disclosure (`info@exultia.tech`).
