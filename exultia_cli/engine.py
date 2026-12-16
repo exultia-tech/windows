@@ -1840,14 +1840,14 @@ webhook_secret =
             return (True, meta, "Authenticated Exultia operator token configured.")
 
         if not require_fleet_tier and tok and re.fullmatch(r"ex_free_[0-9a-fA-F]{16,}", tok):
-            return (True, meta, "Community evaluation API ID configured.")
+            return (True, meta, "Community API ID configured.")
 
         return (
             False,
             meta,
-            "Commercial fleet & custom remote mirror modes require a valid signed Exultia offline license key "
+            "Fleet & custom remote mirror modes require a valid signed Exultia offline license key "
             "(/etc/exultia/license.key) or authenticated Personal Access Token (exultia_pat_*). "
-            "Provision a free 2-host Community token or commercial fleet plan at https://exultia.tech/pricing.",
+            "Provision a free Community token (500 API calls/month) or Team/Enterprise fleet plan at https://exultia.tech/pricing.",
         )
 
     def _rotate_audit_file_if_needed(self) -> None:
