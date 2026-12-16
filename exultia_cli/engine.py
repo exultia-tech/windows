@@ -4253,6 +4253,26 @@ webhook_secret =
             return "\n".join(parts)
         return fallback_cmd
 
+    @staticmethod
+    def _is_windows_wua_reboot_upgrade(target_os: str, upgrade_cmd: str) -> bool:
+        """Return True when a Windows Tier-2 upgrade invokes WUA/wusa/DISM to install MSRC KBs
+        without restricting to RebootBehavior == 0 (e.g. cumulative OS or .NET LCUs)."""
+        if not str(target_os or "").lower().startswith("win"):
+            return False
+        cmd_low = str(upgrade_cmd or "").lower()
+        if not cmd_low:
+            return False
+        invokes_wua_install = (
+            ("microsoft.update.session" in cmd_low and "createupdateinstaller" in cmd_low)
+            or "wusa" in cmd_low
+            or "dism.exe" in cmd_low
+        )
+        if not invokes_wua_install:
+            return False
+        if "rebootbehavior -eq 0" in cmd_low:
+            return False
+        return True
+
     def stage_os_patches(
         self,
         os_filter: Optional[str] = None,
@@ -4382,7 +4402,11 @@ webhook_secret =
 
                 patch_id = p.id.replace(":", "-")
                 bundle_dir = os_stage_dir / patch_id.lower().replace(":", "-")
-                requires_reboot = bool(p.package_upgrade.requires_reboot or p.hot_mitigation.downtime_required)
+                requires_reboot = bool(
+                    p.package_upgrade.requires_reboot
+                    or p.hot_mitigation.downtime_required
+                    or self._is_windows_wua_reboot_upgrade(target_os, explicit_upgrade or "")
+                )
                 is_standalone_bundle = patch_id.upper().startswith(("OSP-", "ARG-"))
                 # On large multi-thousand-item production feeds, only materialize per-bundle script files
                 # for actionable non-reboot or standalone OSP-/ARG- bundles (deferred KBs stay tracked in staged_patches.json)
@@ -5082,6 +5106,12 @@ webhook_secret =
                 if _is_blocked_by_step2_eval(rec):
                     skipped_step2_eval_blocked += 1
                     continue
+
+                if (
+                    not rec.requires_reboot
+                    and self._is_windows_wua_reboot_upgrade(rec.os_distro, rec.upgrade_command or "")
+                ):
+                    rec.requires_reboot = True
 
                 if not rec.requires_reboot:
                     # Non-reboot patch item
@@ -7835,19 +7865,25 @@ webhook_secret =
         # Normalize GNU `sed -i '...'` and bare `ldconfig` natively on FreeBSD/BSD/macOS
         active_cmd = self._normalize_bsd_command(active_cmd)
 
-        # Full-system vendor security upgrades need up to 10 minutes on large host images;
-        # targeted package-manager invocations get 5 minutes; standard probes/commands get 60s.
+        # Windows Cumulative Updates (WUA/wusa/DISM) routinely take 15-25 minutes to stage in CBS;
+        # Linux full-system upgrades get 10 minutes; targeted package managers get 5 minutes; standard probes get 60s.
         if any(
+            tok in active_cmd
+            for tok in (
+                "Microsoft.Update.Session",
+                "wusa",
+                "Install-WindowsFeature",
+                "dism.exe",
+            )
+        ):
+            cmd_timeout = 1800
+        elif any(
             tok in active_cmd
             for tok in (
                 "unattended-upgrade",
                 "dist-upgrade",
                 "upgrade-minimal",
                 "freebsd-update",
-                "Microsoft.Update.Session",
-                "wusa",
-                "Install-WindowsFeature",
-                "dism.exe",
             )
         ):
             cmd_timeout = 600

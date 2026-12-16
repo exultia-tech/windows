@@ -1074,7 +1074,7 @@ class KineticDaemon:
             klp_str = f" | Applied {klp_verified_new} kernel livepatches"
         elif klp_guards_new > 0:
             klp_str = f" | Applied {klp_guards_new} interim kernel runtime guards (reboot pending)"
-        elif self.kernel_livepatch:
+        elif self.kernel_livepatch and not klp_res.get("not_applicable"):
             if klp_verified_active > 0:
                 klp_str = f" | 0 new kernel livepatches ({klp_verified_active} active)"
             elif klp_guards_active > 0:

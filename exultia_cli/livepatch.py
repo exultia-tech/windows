@@ -206,13 +206,14 @@ class KernelLivepatchEngine:
             "runtime_binary_trusted": bool(shirudo_st.get("runtime_binary_trusted", False)),
         }
 
-        recommended_backend = "ebpf+klp"
+        recommended_backend = "not_applicable" if platform.system() != "Linux" else "ebpf+klp"
         if shirudo_summary["enforcement_healthy"]:
             recommended_backend = "shirudo+klp" if sys_livepatch else "shirudo"
-        elif sys_livepatch and (kpatch_bin or headers_avail):
-            recommended_backend = "klp+ebpf"
-        elif btf_vmlinux or kprobes_avail:
-            recommended_backend = "ebpf-kprobe"
+        elif platform.system() == "Linux":
+            if sys_livepatch and (kpatch_bin or headers_avail):
+                recommended_backend = "klp+ebpf"
+            elif btf_vmlinux or kprobes_avail:
+                recommended_backend = "ebpf-kprobe"
 
         active_sysfs_klp: List[str] = []
         if sys_livepatch:
@@ -355,9 +356,35 @@ class KernelLivepatchEngine:
         zero reboot required.
         """
         t0 = time.time()
+        caps = self.probe_kernel_capabilities()
+        shirudo_caps = caps.get("shirudo") if isinstance(caps.get("shirudo"), dict) else {}
+        if (
+            platform.system() != "Linux"
+            and os.environ.get("KINETIC_TEST_MODE") != "1"
+            and not (dry_run and custom_staging_dir)
+            and not shirudo_caps.get("enforcement_healthy")
+        ):
+            return {
+                "mode": mode,
+                "non_commercial_open_source": True,
+                "not_applicable": True,
+                "reason": f"Linux CONFIG_LIVEPATCH/eBPF kernel livepatching is not applicable on {platform.system()}",
+                "requires_reboot": False,
+                "full_kernel_remediation_pending_reboot": False,
+                "zero_reboot_guaranteed": False,
+                "livepatch_verified_count": 0,
+                "runtime_mitigated_count": 0,
+                "capabilities": caps,
+                "livepatch_staging_dir": str(self.livepatch_dir),
+                "applied_livepatches": [],
+                "applied_count": 0,
+                "newly_applied_count": 0,
+                "newly_applied_livepatch_count": 0,
+                "newly_applied_guard_count": 0,
+                "active_livepatches": [],
+            }
         if custom_staging_dir:
             self.livepatch_dir = Path(custom_staging_dir) / "livepatch"
-        caps = self.probe_kernel_capabilities()
         if not dry_run:
             self.livepatch_dir.mkdir(parents=True, exist_ok=True)
             if os.name != "nt":
