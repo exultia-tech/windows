@@ -4675,24 +4675,25 @@ webhook_secret =
             rc, _ = self.execute_shell(
                 f"dpkg-query -W -f='${{Status}}' {safe_pkg} 2>/dev/null | grep -q 'install ok installed'",
                 dry_run=False,
+                allow_self_heal=False,
             )
             return rc == 0
         if target_os in rpm_distros and (Path("/usr/bin/rpm").exists() or Path("/bin/rpm").exists()):
-            rc, _ = self.execute_shell(f"rpm -q {safe_pkg} >/dev/null 2>&1", dry_run=False)
+            rc, _ = self.execute_shell(f"rpm -q {safe_pkg} >/dev/null 2>&1", dry_run=False, allow_self_heal=False)
             return rc == 0
         if target_os in apk_distros and (Path("/sbin/apk").exists() or Path("/usr/bin/apk").exists()):
-            rc, _ = self.execute_shell(f"apk info -e {safe_pkg} >/dev/null 2>&1", dry_run=False)
+            rc, _ = self.execute_shell(f"apk info -e {safe_pkg} >/dev/null 2>&1", dry_run=False, allow_self_heal=False)
             return rc == 0
         if target_os == "arch" and Path("/usr/bin/pacman").exists():
-            rc, _ = self.execute_shell(f"pacman -Q {safe_pkg} >/dev/null 2>&1", dry_run=False)
+            rc, _ = self.execute_shell(f"pacman -Q {safe_pkg} >/dev/null 2>&1", dry_run=False, allow_self_heal=False)
             return rc == 0
         if target_os == "void" and Path("/usr/bin/xbps-query").exists():
-            rc, _ = self.execute_shell(f"xbps-query -S {safe_pkg} >/dev/null 2>&1", dry_run=False)
+            rc, _ = self.execute_shell(f"xbps-query -S {safe_pkg} >/dev/null 2>&1", dry_run=False, allow_self_heal=False)
             return rc == 0
         if self._normalize_distro_id(target_os) == "freebsd" and Path("/usr/sbin/pkg").exists():
             if pkg_name.strip().lower() == "openzfs" and Path("/sbin/zfs").exists():
                 return True
-            rc, _ = self.execute_shell(f"pkg info -e {safe_pkg} >/dev/null 2>&1", dry_run=False)
+            rc, _ = self.execute_shell(f"pkg info -e {safe_pkg} >/dev/null 2>&1", dry_run=False, allow_self_heal=False)
             return rc == 0
         return True
 
@@ -4791,7 +4792,7 @@ webhook_secret =
         reboot_needed = False
         chk_cmd = profile.get("needs_reboot_check_cmd", "false")
         if chk_cmd and chk_cmd != "false" and not sim_mode:
-            r_code, _ = self.execute_shell(chk_cmd, dry_run=False)
+            r_code, _ = self.execute_shell(chk_cmd, dry_run=False, allow_self_heal=False)
             reboot_needed = (r_code == 0)
 
         latency = (time.time() - t0) * 1000
@@ -7945,6 +7946,7 @@ webhook_secret =
                 or stripped.startswith("xbps-query -S ")
                 or stripped.startswith("test -f /var/run/reboot-required")
                 or stripped.startswith("needs-restarting")
+                or ("RebootRequired" in stripped and "RebootPending" in stripped)
                 or (bool(os.environ.get("EXULTIA_SHIM_PATH")) and not has_actionable_fault)
             )
 

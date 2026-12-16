@@ -3,7 +3,7 @@ Exultia Kinetic Standalone Engine
 Autonomous zero-downtime hotfix stream and sub-second deterministic rollback engine.
 """
 
-__version__ = "2.5.8"
+__version__ = "2.5.9"
 __author__ = "Exultia Security Technologies"
 
 try:
