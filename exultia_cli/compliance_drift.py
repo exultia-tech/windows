@@ -22,7 +22,7 @@ from typing import List, Dict, Optional, Tuple, Any, Callable, Union
 from .runtime_env import clean_host_env, resolve_host_binary
 from .evidence import ProbeSignal, summarize_probe_signals
 from .drift_adapters import PlatformAdapter, resolve_platform_adapter
-from .drift_controls import evaluate_control, remediate_control
+from .drift_controls import detect_ip_forward_exemption, evaluate_control, remediate_control
 from .drift_policy import (
     CANONICAL_78_CONTROLS,
     CANONICAL_78_CONTROLS_BY_ID,
@@ -251,6 +251,39 @@ def _revert_sysctl_sim(key: str, desired: str, custom_root: Optional[Path] = Non
         return (True, f"Applied & verified sysctl {eff_key}={eff_desired} in {conf_file}")
     except Exception as e:
         return (False, str(e))
+
+
+def _check_ip_forward_sim(
+    custom_root: Optional[Path] = None,
+    host_role: Optional[str] = None,
+    is_router: bool = False,
+) -> Tuple[bool, str]:
+    """Check net.ipv4.ip_forward = 0 while auto-exempting container, hypervisor, VPN, and router hosts."""
+    exempt = detect_ip_forward_exemption(
+        custom_root=custom_root,
+        host_role=host_role,
+        is_router=is_router,
+    )
+    if exempt:
+        return (False, f"EXEMPTED ({exempt})")
+    return _check_sysctl_sim("net.ipv4.ip_forward", "0", custom_root)
+
+
+def _revert_ip_forward_sim(
+    custom_root: Optional[Path] = None,
+    dry_run: bool = False,
+    host_role: Optional[str] = None,
+    is_router: bool = False,
+) -> Tuple[bool, str]:
+    """Revert net.ipv4.ip_forward = 0 unless host requires IP forwarding for containers/VMs/routing."""
+    exempt = detect_ip_forward_exemption(
+        custom_root=custom_root,
+        host_role=host_role,
+        is_router=is_router,
+    )
+    if exempt:
+        return (True, f"Skipped net.ipv4.ip_forward=0 ({exempt})")
+    return _revert_sysctl_sim("net.ipv4.ip_forward", "0", custom_root, dry_run)
 
 
 def _check_sshd_param(key: str, desired: str, custom_root: Optional[Path] = None) -> Tuple[bool, str]:
@@ -569,8 +602,8 @@ def get_authoritative_controls() -> List[ComplianceControl]:
             description="Disables packet routing across interfaces to maintain host isolation and prevent rogue gateway routing.",
             target_path="/etc/sysctl.d/99-exultia-drift.conf",
             desired_value="net.ipv4.ip_forward = 0",
-            check_fn=lambda ctrl, root: _check_sysctl_sim("net.ipv4.ip_forward", "0", root),
-            revert_fn=lambda ctrl, root, dry: _revert_sysctl_sim("net.ipv4.ip_forward", "0", root, dry)
+            check_fn=lambda ctrl, root: _check_ip_forward_sim(root),
+            revert_fn=lambda ctrl, root, dry: _revert_ip_forward_sim(root, dry)
         ),
         ComplianceControl(
             control_id="SOX-PCI-SYSCTL-02",
@@ -954,6 +987,14 @@ class ComplianceDriftManager:
         active_controls = self.filter_controls()
 
         for ctrl in active_controls:
+            if ctrl.control_id == "SOX-PCI-SYSCTL-01":
+                exempt = detect_ip_forward_exemption(
+                    custom_root=self.custom_root,
+                    host_role=self.policy.host_role,
+                    is_router=bool((self.policy.network_policy or {}).get("is_router", False)),
+                )
+                if exempt:
+                    continue
             if ctrl.check_fn:
                 try:
                     is_drifted, current_val = ctrl.check_fn(ctrl, self.custom_root)

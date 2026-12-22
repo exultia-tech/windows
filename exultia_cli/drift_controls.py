@@ -2385,12 +2385,94 @@ def _rem_std_061(adapter: PlatformAdapter, _policy: DriftPolicyInputs, dry_run: 
     return (False, "Unable to clear promiscuous flags", [])
 
 
+_FORWARDING_IFACE_EXACT = frozenset({
+    "docker0",
+    "cni0",
+    "weave",
+    "podman0",
+    "virbr0",
+    "lxcbr0",
+    "lxdbr0",
+    "tailscale0",
+    "cilium_host",
+    "cilium_net",
+    "kube-ipvs0",
+})
+_FORWARDING_IFACE_PREFIXES = (
+    "br-",        # Docker user-defined bridge networks
+    "docker",     # docker0 / docker_gwbridge
+    "cni",        # CNI bridges
+    "flannel",    # Flannel VXLAN / host-gw
+    "cali",       # Calico veth / tunl
+    "tunl",       # Calico IP-in-IP
+    "cilium_",    # Cilium interfaces
+    "podman",     # Podman bridges
+    "virbr",      # libvirt NAT bridges
+    "vmbr",       # Proxmox VE bridges
+    "lxcbr",      # LXC bridges
+    "lxdbr",      # LXD / Incus bridges
+    "incusbr",    # Incus bridges
+    "wg",         # WireGuard tunnels
+    "tailscale",  # Tailscale mesh
+    "zt",         # ZeroTier interfaces
+)
+_FORWARDING_HOST_MARKERS = (
+    ("run/docker.sock", "active Docker daemon socket"),
+    ("var/run/docker.sock", "active Docker daemon socket"),
+    ("run/podman/podman.sock", "active Podman daemon socket"),
+    ("etc/pve", "Proxmox VE hypervisor node"),
+)
+
+
+def detect_ip_forward_exemption(
+    custom_root: Optional[Path] = None,
+    host_role: Optional[str] = None,
+    is_router: bool = False,
+) -> Optional[str]:
+    """Return a human-readable exemption reason if IPv4 forwarding must stay enabled on this host.
+
+    Protects container hosts (Docker, Podman, Kubernetes CNI), hypervisors (Proxmox VE,
+    libvirt/KVM, LXC/LXD/Incus), VPN gateways (WireGuard, Tailscale, ZeroTier), and
+    explicit `router` host roles from having `net.ipv4.ip_forward` forced to `0`.
+    """
+    if (host_role or "").strip().lower() == "router" or bool(is_router):
+        return "router host_role configured"
+
+    if custom_root is None and os.name == "nt":
+        return None
+
+    root = custom_root if custom_root is not None else Path("/")
+    net_dir = root / "sys" / "class" / "net"
+    try:
+        if net_dir.is_dir():
+            for entry in sorted(net_dir.iterdir(), key=lambda p: p.name):
+                name = entry.name
+                if name in _FORWARDING_IFACE_EXACT or name.startswith(_FORWARDING_IFACE_PREFIXES):
+                    return f"container/virtualization/tunnel interface '{name}' detected"
+    except OSError:
+        pass
+
+    for rel, label in _FORWARDING_HOST_MARKERS:
+        try:
+            if (root / rel).exists():
+                return f"{label} detected (/{rel})"
+        except OSError:
+            pass
+
+    return None
+
+
 def _app_std_062(adapter: PlatformAdapter, policy: DriftPolicyInputs) -> Tuple[bool, str]:
     ok, reason = _posix_applicable(adapter, policy)
     if not ok:
         return (ok, reason)
-    if policy.host_role.lower() == "router" or bool((policy.network_policy or {}).get("is_router", False)):
-        return (False, "IP forwarding permitted on router role")
+    exempt = detect_ip_forward_exemption(
+        custom_root=adapter.custom_root,
+        host_role=policy.host_role,
+        is_router=bool((policy.network_policy or {}).get("is_router", False)),
+    )
+    if exempt:
+        return (False, f"IP forwarding permitted ({exempt})")
     return (True, "Non-router role must disable IP forwarding")
 
 
