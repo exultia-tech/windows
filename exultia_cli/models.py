@@ -1006,8 +1006,7 @@ class PatchManagementPolicy:
     fullauto_enabled: bool = False
     fullauto_confirmed: bool = False
     kernel_livepatch_enabled: bool = True
-    kernel_livepatch_mode: str = "auto"  # "auto", "klp", "ebpf", "both", "shirudo", "disabled"
-    shirudo_integration: str = "auto"  # "auto", "prefer", "disabled"
+    kernel_livepatch_mode: str = "auto"  # "auto", "klp", "ebpf", "both", "disabled"
     tpm_pcr_extend: bool = False  # Optionally extend TPM 2.0 Debug PCR 16 on security events
     tpm_pcr_index: int = 16
     ai_self_heal_mode: str = "manual"  # "off", "manual" (requires operator approval), "auto" (autonomous self-heal)

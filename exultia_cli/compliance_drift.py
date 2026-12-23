@@ -287,7 +287,27 @@ def _revert_ip_forward_sim(
 
 
 def _check_sshd_param(key: str, desired: str, custom_root: Optional[Path] = None) -> Tuple[bool, str]:
-    """Check OpenSSH configuration parameter."""
+    """Check OpenSSH configuration parameter (prefers effective `sshd -T` on live POSIX hosts)."""
+    if custom_root is None and platform.system() in ("Linux", "FreeBSD"):
+        sshd_bin = resolve_host_binary("sshd", ("/usr/sbin/sshd", "/sbin/sshd", "/usr/local/sbin/sshd"))
+        if sshd_bin:
+            try:
+                res = subprocess.run(
+                    [sshd_bin, "-T"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    env=clean_host_env(),
+                )
+                if res.returncode == 0 and res.stdout:
+                    target_k = key.lower()
+                    for line in res.stdout.splitlines():
+                        parts = line.strip().split(None, 1)
+                        if len(parts) == 2 and parts[0].lower() == target_k:
+                            val = parts[1].strip()
+                            return (val.lower() != desired.lower(), val)
+            except Exception:
+                pass
     search_paths = []
     if custom_root:
         search_paths.append(custom_root / "etc" / "ssh" / "sshd_config.d" / "00-exultia-drift.conf")
@@ -357,7 +377,15 @@ def _revert_sshd_param(key: str, desired: str, custom_root: Optional[Path] = Non
                 return (False, "Refused PasswordAuthentication no on live host: no non-empty SSH authorized_keys found")
         if main_cfg.exists() and not main_cfg.is_symlink():
             cur_main = main_cfg.read_text(encoding="utf-8", errors="replace")
-            if not re.search(r"(?m)^\s*Include\s+[^\n#]*sshd_config\.d", cur_main):
+            m_inc = re.search(r"(?m)^\s*Include\s+[^\n#]*sshd_config\.d", cur_main)
+            first_dir = None
+            for _ln in cur_main.splitlines():
+                _s = _ln.strip()
+                if not _s or _s.startswith("#"):
+                    continue
+                first_dir = _s
+                break
+            if m_inc is None or (first_dir is not None and not first_dir.lower().startswith("include ")):
                 prev_main_content = cur_main
                 # OpenSSH uses first-match-wins semantics: Include MUST be placed at the top of sshd_config
                 _atomic_write_text(

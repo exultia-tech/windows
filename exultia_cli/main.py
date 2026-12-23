@@ -32,15 +32,6 @@ from .compliance_drift import (
     audit_insecure_defaults,
     audit_supply_chain_lockfiles,
 )
-from .shirudo_bridge import (
-    collect_shirudo_attestation,
-    install_shirudo_package,
-    list_shirudo_packages,
-    load_shirudo_upatch,
-    query_shirudo_status,
-    sync_shirudo_tree,
-    upgrade_shirudo_packages,
-)
 from .tpm_attest import (
     DEFAULT_TPM_PCR_INDEX,
     extend_tpm_pcr_sha256,
@@ -96,7 +87,6 @@ KNOWN_SUBCOMMANDS = {
     "self-update",
     "selfupdate",
     "config",
-    "shirudo",
     "attest",
 }
 
@@ -134,7 +124,6 @@ TOP_LEVEL_MODE_FLAGS = {
     "--self-heal": ["self-heal"],
     "--self-update": ["self-update"],
     "--config-info": ["config"],
-    "--shirudo": ["shirudo"],
     "--attest": ["attest"],
 }
 
@@ -335,7 +324,7 @@ def _add_shared_patch_and_daemon_flags(p: argparse.ArgumentParser, is_daemon: bo
     )
     p.add_argument(
         "--livepatch-mode",
-        choices=["auto", "klp", "ebpf", "both", "shirudo"],
+        choices=["auto", "klp", "ebpf", "both"],
         default="auto",
         help="Open-source kernel livepatch backend mode (default: auto)",
     )
@@ -661,7 +650,7 @@ def build_parser() -> argparse.ArgumentParser:
     lp_parser = subparsers.add_parser("livepatch", parents=[common_parser])
     lp_parser.add_argument("action", choices=["probe", "apply", "unload", "rollback", "status"], default="status", nargs="?")
     lp_parser.add_argument("--cve", default=None)
-    lp_parser.add_argument("--mode", choices=["auto", "klp", "ebpf", "both", "shirudo"], default="auto")
+    lp_parser.add_argument("--mode", choices=["auto", "klp", "ebpf", "both"], default="auto")
     lp_parser.add_argument("--compile-klp", action="store_true", default=False)
     lp_parser.add_argument("--dry-run", action="store_true", default=False)
 
@@ -724,30 +713,17 @@ def build_parser() -> argparse.ArgumentParser:
     test_parser = subparsers.add_parser("test", parents=[common_parser])
     test_parser.add_argument("--behavioral", action="store_true", default=False, help="Execute runnable exploit-vs-legitimate-traffic & eventlog tamper gates")
 
-    sh_bridge_parser = subparsers.add_parser(
-        "shirudo",
-        parents=[common_parser],
-        help="Interoperate with BSD-2-Clause Shirudo runtime (status, packages, sync, upgrade, install, load, attest)",
-    )
-    sh_bridge_parser.add_argument("action", choices=["status", "packages", "sync", "upgrade", "install", "load", "attest"], default="status", nargs="?")
-    sh_bridge_parser.add_argument("--package", default=None, help="Shirudo BPM package reference for `install` (<source>/<name> or oci://...)")
-    sh_bridge_parser.add_argument("--upatch", default=None, help="Path to signed `.upatch` archive for `load`")
-    sh_bridge_parser.add_argument("--cve", default=None, help="Optional CVE ID to correlate against Shirudo status/upatches")
-    sh_bridge_parser.add_argument("--nonce", default=None, help="Optional attestation nonce for `shirudo attest`")
-    sh_bridge_parser.add_argument("--pcrs", default=None, help="Optional PCR list for `shirudo attest`")
-    sh_bridge_parser.add_argument("--out", "--output", dest="output_path", default=None, help="Optional output file path")
-    sh_bridge_parser.add_argument("--dry-run", action="store_true", default=False)
-
     attest_parser = subparsers.add_parser(
         "attest",
         parents=[common_parser],
-        help="Generate or verify signed Exultia hash-chain + optional TPM 2.0 / Shirudo host attestation",
+        help="Generate or verify signed Exultia hash-chain + optional TPM 2.0 host attestation",
     )
     attest_parser.add_argument("--nonce", default=None, help="Caller challenge nonce string/hex for freshness binding")
     attest_parser.add_argument("--pcr", type=int, default=DEFAULT_TPM_PCR_INDEX, help="TPM 2.0 PCR index to read/quote (default: 16)")
     attest_parser.add_argument("--out", "--output", dest="output_path", default=None, help="Write attestation JSON bundle to path")
     attest_parser.add_argument("--verify", dest="verify_bundle", default=None, help="Verify an existing `exultia.attestation.v1` JSON file")
-    attest_parser.add_argument("--pubkey", default=None, help="Optional 64-hex Ed25519 host public key pin for `--verify`")
+    attest_parser.add_argument("--pubkey", default=None, help="64-hex Ed25519 host public key pin required for `--verify`")
+    attest_parser.add_argument("--allow-unpinned", dest="allow_unpinned", action="store_true", default=False, help="Allow unpinned self-signed verification on `attest --verify`")
     attest_parser.add_argument("--ak-context", default=None, help="Optional TPM 2.0 AK context path for `tpm2_quote`")
     attest_parser.add_argument("--extend-test", dest="extend_test", action="store_true", default=False, help="Append a safe verification event (and extend PCR if configured)")
 
@@ -1051,8 +1027,13 @@ def _apply_sideloaded_config_to_args(args: argparse.Namespace, argv: List[str], 
 
     if not is_explicit_targeted_op:
         if hasattr(args, "auto_stage_patches") and not _flag_present(argv, "--stage", "--auto-stage", "--no-stage", "--no-auto-stage"):
-            if "auto_stage_patches" in prefs:
+            if "auto_stage" in prefs:
+                args.auto_stage_patches = bool(prefs["auto_stage"])
+            elif "auto_stage_patches" in prefs:
                 args.auto_stage_patches = bool(prefs["auto_stage_patches"])
+        if hasattr(args, "allow_downgrade") and not _flag_present(argv, "--allow-downgrade"):
+            if "allow_downgrade" in prefs:
+                args.allow_downgrade = bool(prefs["allow_downgrade"])
         if hasattr(args, "auto_patch_non_reboot") and not _flag_present(argv, "--non-reboot", "--auto-patch-non-reboot"):
             if "auto_patch_non_reboot" in prefs:
                 args.auto_patch_non_reboot = bool(prefs["auto_patch_non_reboot"])
@@ -1066,7 +1047,7 @@ def _apply_sideloaded_config_to_args(args: argparse.Namespace, argv: List[str], 
             if "disruptive_auto_reboot" in prefs:
                 args.disruptive_auto_reboot = bool(prefs["disruptive_auto_reboot"])
         if hasattr(args, "fullauto") and not _flag_present(argv, "--fullauto"):
-            if prefs.get("fullauto_confirmed"):
+            if prefs.get("fullauto_confirmed") and prefs.get("fullauto_enabled") is not False:
                 args.fullauto = True
                 args.confirm = True
 
@@ -1248,7 +1229,6 @@ def _cli_entry_impl(raw_argv: Optional[List[str]] = None):
         args.kernel_livepatch = True
         args.disruptive_auto_reboot = True
         args.fullauto = True
-        args.confirm = True
         if hasattr(args, "revert_drift"):
             args.revert_drift = True
 
@@ -1354,7 +1334,7 @@ def _cli_entry_impl(raw_argv: Optional[List[str]] = None):
         or getattr(args, "patch_limit", None) is not None
     )
     if args.command == "apply" or (args.command == "patch" and is_hotfix_batch_or_cve and not (
-        args.auto_patch_non_reboot or args.vendor_native or args.kernel_livepatch or args.disruptive_auto_reboot or args.fullauto
+        args.auto_patch_non_reboot or args.disruptive_auto_reboot or args.fullauto
     )):
         raw_os_arg = getattr(args, "os", None)
         if raw_os_arg and str(raw_os_arg).strip().lower() == "all":
@@ -1430,6 +1410,22 @@ def _cli_entry_impl(raw_argv: Optional[List[str]] = None):
             else:
                 _run_drift_command(engine, "fix", getattr(args, "compliance_mode", "sox_pci"), args.dry_run, False)
 
+        vendor_res = None
+        if getattr(args, "vendor_native", False):
+            vendor_res = engine.execute_vendor_native_updates(
+                os_filter=target_os or engine.detect_host_os(),
+                include_disruptive=False,
+                enable_builtin_autoupdate=True,
+                dry_run=args.dry_run,
+            )
+        klp_res = None
+        if getattr(args, "kernel_livepatch", False) and getattr(args, "livepatch_mode", "auto") != "disabled":
+            klp_res = engine.apply_kernel_livepatches(
+                cve_filter=getattr(args, "cve", None),
+                mode=getattr(args, "livepatch_mode", "auto"),
+                dry_run=args.dry_run,
+            )
+
         elapsed_total_s = round(time.time() - t_batch_start, 2)
         rem_summary = engine.get_fixable_feed_summary()
         if args.json:
@@ -1445,6 +1441,10 @@ def _cli_entry_impl(raw_argv: Optional[List[str]] = None):
                 out_payload["threat_feed_summary"] = rem_summary
             if drift_results is not None:
                 out_payload["drift_reconciled"] = [r.to_dict() for r in drift_results]
+            if vendor_res is not None:
+                out_payload["vendor_native_result"] = vendor_res
+            if klp_res is not None:
+                out_payload["kernel_livepatch_result"] = klp_res
             print(json.dumps(out_payload, indent=2))
         else:
             if rem_summary and getattr(args, "patch_all", False) and not getattr(args, "tech", None) and not getattr(args, "patch_limit", None):
@@ -1505,7 +1505,7 @@ def _cli_entry_impl(raw_argv: Optional[List[str]] = None):
             or getattr(args, "defer_until", None)
         )
 
-        if (args.vendor_native or args.kernel_livepatch) and not wants_bundle_staging:
+        if (args.vendor_native or args.kernel_livepatch) and not wants_bundle_staging and not getattr(args, "cve", None) and not getattr(args, "tech", None) and not getattr(args, "patch_all", False):
             target_os = engine.detect_host_os(args.os)
             vendor_res = None
             klp_res = None
@@ -1715,8 +1715,6 @@ def _cli_entry_impl(raw_argv: Optional[List[str]] = None):
                 print(f"  • CONFIG_LIVEPATCH (/sys/kernel/livepatch): {caps['config_livepatch_supported']}")
                 print(f"  • BTF / eBPF CO-RE (/sys/kernel/btf/vmlinux): {caps['btf_ebpf_core_supported']}")
                 print(f"  • kprobes (/sys/kernel/tracing/kprobe_events): {caps['kprobes_supported']}")
-                sh_cap = caps.get("shirudo") or {}
-                print(f"  • Shirudo Runtime Interop: {'DETECTED (' + str(sh_cap.get('status')) + ')' if sh_cap.get('detected') else 'not_installed'}")
                 print(f"  • Recommended Non-Commercial Backend: {caps['recommended_backend']}")
             sys.exit(0)
         elif args.action == "apply":
@@ -2111,9 +2109,8 @@ def _cli_entry_impl(raw_argv: Optional[List[str]] = None):
 
             if getattr(args, "probe_livepatch", False):
                 caps = engine.probe_kernel_livepatch_capabilities()
-                sh_cap = caps.get("shirudo") or {}
                 print(f"\n  Kernel Livepatch Probe ({caps['kernel_release']}):")
-                print(f"    • CONFIG_LIVEPATCH: {caps['config_livepatch_supported']} | BTF/eBPF CO-RE: {caps['btf_ebpf_core_supported']} | Shirudo: {sh_cap.get('status', 'not_installed')} | Recommended: {caps['recommended_backend']}")
+                print(f"    • CONFIG_LIVEPATCH: {caps['config_livepatch_supported']} | BTF/eBPF CO-RE: {caps['btf_ebpf_core_supported']} | Recommended: {caps['recommended_backend']}")
 
             if args.audit and info['recent_audit_trail']:
                 print("\n  Recent Audit Trail:")
@@ -2183,87 +2180,17 @@ def _cli_entry_impl(raw_argv: Optional[List[str]] = None):
         ok = run_self_test(engine)
         sys.exit(0 if ok else 1)
 
-    elif args.command == "shirudo":
-        act = getattr(args, "action", "status")
-        if act == "status":
-            st = query_shirudo_status()
-            if getattr(args, "cve", None):
-                from .shirudo_bridge import correlate_cve_with_shirudo
-                st["cve_correlation"] = correlate_cve_with_shirudo(args.cve, st)
-            if args.json:
-                print(json.dumps(st, indent=2))
-            else:
-                print(f"\n[Exultia Shirudo Bridge] Detected: {st.get('detected')} | Status: {st.get('status')} | LSM Attached: {st.get('lsm_attached')} | Healthy: {st.get('enforcement_healthy')}")
-                if st.get("reason"):
-                    print(f"  Reason: {st['reason']}")
-                print(f"  Loaded Upatches: {st.get('loaded_upatches_count', 0)} | Tamper Attempts: {st.get('tamper_attempts_total', 0)}")
-            sys.exit(1 if st.get("tampered") else 0)
-        elif act == "packages":
-            res = list_shirudo_packages()
-            if args.json:
-                print(json.dumps(res, indent=2))
-            else:
-                print(f"[Exultia Shirudo Bridge] Installed BPM Packages ({len(res.get('packages') or [])}):")
-                for pkg in res.get("packages") or []:
-                    print(f"  • {pkg.get('name', pkg)}")
-                if res.get("error"):
-                    print(f"  Note: {res['error']}")
-            sys.exit(0 if not res.get("error") else 1)
-        elif act == "sync":
-            res = sync_shirudo_tree(dry_run=getattr(args, "dry_run", False))
-            engine.log_audit("SHIRUDO_TREE_SYNC", getattr(args, "cve", None) or "SYSTEM", "SUCCESS" if res.get("ok") else "FAILED", str(res.get("error") or "bpm tree sync"))
-            if args.json:
-                print(json.dumps(res, indent=2))
-            else:
-                print(f"[Exultia Shirudo Bridge] tree sync ok={res.get('ok')} error={res.get('error')}")
-            sys.exit(0 if res.get("ok") else 1)
-        elif act == "upgrade":
-            res = upgrade_shirudo_packages(dry_run=getattr(args, "dry_run", False))
-            engine.log_audit("SHIRUDO_BPM_UPGRADE", getattr(args, "cve", None) or "SYSTEM", "SUCCESS" if res.get("ok") else "FAILED", str(res.get("error") or "bpm upgrade"))
-            if args.json:
-                print(json.dumps(res, indent=2))
-            else:
-                print(f"[Exultia Shirudo Bridge] bpm upgrade ok={res.get('ok')} error={res.get('error')}")
-            sys.exit(0 if res.get("ok") else 1)
-        elif act == "install":
-            pkg_ref = getattr(args, "package", None)
-            if not pkg_ref:
-                sys.stderr.write("[Exultia Error] Specify `--package <source/name[@version]|oci://...>` for `shirudo install`.\n")
-                sys.exit(2)
-            res = install_shirudo_package(pkg_ref, dry_run=getattr(args, "dry_run", False))
-            engine.log_audit("SHIRUDO_BPM_INSTALL", getattr(args, "cve", None) or pkg_ref, "SUCCESS" if res.get("ok") else "FAILED", str(res.get("error") or pkg_ref))
-            if args.json:
-                print(json.dumps(res, indent=2))
-            else:
-                print(f"[Exultia Shirudo Bridge] bpm install '{pkg_ref}' ok={res.get('ok')} error={res.get('error')}")
-            sys.exit(0 if res.get("ok") else 1)
-        elif act == "load":
-            up_path = getattr(args, "upatch", None)
-            if not up_path:
-                sys.stderr.write("[Exultia Error] Specify `--upatch /path/to/file.upatch` for `shirudo load`.\n")
-                sys.exit(2)
-            res = load_shirudo_upatch(up_path, dry_run=getattr(args, "dry_run", False))
-            engine.log_audit("SHIRUDO_UPATCH_LOAD", getattr(args, "cve", None) or up_path, "SUCCESS" if res.get("ok") else "FAILED", str(res.get("error") or up_path))
-            if args.json:
-                print(json.dumps(res, indent=2))
-            else:
-                print(f"[Exultia Shirudo Bridge] upatch load '{up_path}' ok={res.get('ok')} error={res.get('error')}")
-            sys.exit(0 if res.get("ok") else 1)
-        elif act == "attest":
-            res = collect_shirudo_attestation(
-                nonce=getattr(args, "nonce", None),
-                pcrs=getattr(args, "pcrs", None),
-                out_path=getattr(args, "output_path", None),
-            )
-            if args.json:
-                print(json.dumps(res, indent=2))
-            else:
-                print(f"[Exultia Shirudo Bridge] attest ok={res.get('ok')} sha256={res.get('sha256')} error={res.get('error')}")
-            sys.exit(0 if res.get("ok") else 1)
-
     elif args.command == "attest":
         ver_path = getattr(args, "verify_bundle", None)
         if ver_path:
+            pubkey_pin = getattr(args, "pubkey", None)
+            if not pubkey_pin and not getattr(args, "allow_unpinned", False):
+                err_out = {
+                    "verified": False,
+                    "error": "Unpinned attestation verification refused: pass --pubkey <64-hex> or explicit --allow-unpinned",
+                }
+                print(json.dumps(err_out, indent=2) if args.json else f"[Exultia Attest] [FAIL] {err_out['error']}")
+                sys.exit(1)
             try:
                 bundle_doc = json.loads(Path(ver_path).read_text(encoding="utf-8"))
             except Exception as exc:
@@ -2273,7 +2200,7 @@ def _cli_entry_impl(raw_argv: Optional[List[str]] = None):
             ok, detail = verify_host_attestation(
                 bundle_doc,
                 expected_nonce=getattr(args, "nonce", None),
-                expected_pubkey_hex=getattr(args, "pubkey", None),
+                expected_pubkey_hex=pubkey_pin,
             )
             if args.json:
                 print(json.dumps(detail, indent=2))
@@ -2284,13 +2211,11 @@ def _cli_entry_impl(raw_argv: Optional[List[str]] = None):
         if getattr(args, "extend_test", False):
             engine.log_audit("ATTESTATION_CHECKPOINT", "SYSTEM", "VERIFIED", f"Attestation PCR[{getattr(args, 'pcr', DEFAULT_TPM_PCR_INDEX)}] checkpoint")
 
-        shirudo_st = query_shirudo_status()
         bundle = generate_host_attestation(
             state_dir=engine.base_dir,
             nonce=getattr(args, "nonce", None),
             pcr_index=int(getattr(args, "pcr", DEFAULT_TPM_PCR_INDEX)),
             cbom_path=engine.custom_cbom_path or engine.cbom_file,
-            shirudo_status=shirudo_st,
             ak_context=getattr(args, "ak_context", None),
         )
         out_p = getattr(args, "output_path", None)
@@ -2306,7 +2231,6 @@ def _cli_entry_impl(raw_argv: Optional[List[str]] = None):
             print(f"  Nonce         : {pay['nonce']}")
             print(f"  Eventlog      : intact={pay['eventlog']['intact']} entries={pay['eventlog']['entries']} head={str(pay['eventlog']['chain_head'])[:16]}...")
             print(f"  TPM Present   : {pay['tpm']['tpm_present']} (ver={pay['tpm'].get('tpm_version')}, pcr{pay['tpm']['pcr_index']}={str(pay['tpm'].get('pcr_sha256') or 'none')[:16]})")
-            print(f"  Shirudo       : detected={pay['shirudo'].get('detected')} status={pay['shirudo'].get('status', 'not_installed')}")
             print(f"  Ed25519 Key   : {bundle['signature']['public_key_hex']}")
             if out_p:
                 print(f"  Saved Bundle  : {out_p}")
@@ -2562,9 +2486,14 @@ def _cli_entry_impl(raw_argv: Optional[List[str]] = None):
             sys.exit(0 if res.get("ok") else 1)
 
         mirrors_override = [args.mirror_url] if getattr(args, "mirror_url", None) else None
+        _allow_dg = (
+            bool(args.allow_downgrade)
+            if _flag_present(sys.argv[1:], "--allow-downgrade")
+            else bool((getattr(engine, "sideloaded_preferences", None) or {}).get("allow_downgrade", False))
+        )
         updater = engine.create_self_updater(
             mirror_urls=mirrors_override,
-            allow_downgrade=bool(getattr(args, "allow_downgrade", False)),
+            allow_downgrade=_allow_dg,
             target_binary=getattr(args, "target_binary", None),
         )
 

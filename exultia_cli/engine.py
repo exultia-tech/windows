@@ -47,7 +47,6 @@ from .runtime_env import (
     open_url,
     resolve_host_binary,
 )
-from .shirudo_bridge import query_shirudo_status
 from .tpm_attest import HashChainedEventLog, probe_tpm_capabilities
 from .evidence import (
     REMEDIATION_STATES,
@@ -61,6 +60,10 @@ from .evidence import (
     resolve_portable_kernel_package,
     query_installed_package_version,
 )
+
+
+class FeedIntegrityError(ValueError):
+    """Raised when feed metadata, anti-strip checks, or delegated keys fail verification."""
 
 
 def redact_secret(text: str) -> str:
@@ -743,9 +746,6 @@ post_patch_hook =
 kernel_livepatch_enabled = true
 kernel_livepatch_mode = auto
 
-[shirudo]
-shirudo_integration = auto
-
 [attestation]
 tpm_pcr_extend = false
 tpm_pcr_index = 16
@@ -1370,7 +1370,6 @@ webhook_secret =
             "webhook_secret": "webhook_secret",
             "kernel_livepatch_mode": "kernel_livepatch_mode",
             "livepatch_mode": "kernel_livepatch_mode",
-            "shirudo_integration": "shirudo_integration",
             "compliance_mode": "compliance_mode",
             "drift_policy_file": "drift_policy_file",
             "host_role": "host_role",
@@ -1626,18 +1625,26 @@ webhook_secret =
             or ""
         ).strip()
         if configured_tok:
-            license_id = configured_tok
+            if re.match(r"^(?:exultia_pat_|ex_ent_|ex_free_|sk-|ghp_|github_pat_|AKIA)", configured_tok):
+                _tok_pfx = configured_tok.split("_", 2)[0] if "_" in configured_tok else configured_tok[:4]
+                if configured_tok.startswith("exultia_pat_"):
+                    _tok_pfx = "exultia_pat"
+                elif configured_tok.startswith(("ex_ent_", "ex_free_")):
+                    _tok_pfx = configured_tok[:6]
+                license_id = f"{_tok_pfx}_sha256:{hashlib.sha256(configured_tok.encode('utf-8')).hexdigest()[:8]}"
+            else:
+                license_id = configured_tok
             verification_status = "format_only_unverified"
             if configured_tok.startswith("ex_ent_"):
-                tier = "enterprise"
-                licensed_nodes = 25
+                # Regex-only ex_ent_* is unverified locally until backed by signed license.key or server watermark
+                tier = "community"
+                licensed_nodes = 0
 
         license_expired = False
         license_expires_at: Optional[str] = None
         has_valid_signed_license = False
         has_valid_pat_entitlement = bool(
             re.fullmatch(r"exultia_pat_[A-Za-z0-9._-]{16,}", configured_tok)
-            or re.fullmatch(r"ex_ent_[0-9a-fA-F]{16,}", configured_tok)
         )
 
         key_candidates = [self.config_dir / "license.key", Path("/etc/exultia/license.key")]
@@ -1732,15 +1739,15 @@ webhook_secret =
                         licensed_nodes = 0
                 elif raw_key_text:
                     first_line = raw_key_text.splitlines()[0].strip()
-                    license_id = first_line
+                    if re.match(r"^(?:exultia_pat_|ex_ent_|ex_free_|sk-|ghp_|github_pat_|AKIA)", first_line):
+                        _fl_pfx = "exultia_pat" if first_line.startswith("exultia_pat_") else (first_line[:6] if first_line.startswith(("ex_ent_", "ex_free_")) else first_line[:4])
+                        license_id = f"{_fl_pfx}_sha256:{hashlib.sha256(first_line.encode('utf-8')).hexdigest()[:8]}"
+                    else:
+                        license_id = first_line
                     if re.fullmatch(r"exultia_pat_[A-Za-z0-9._-]{16,}", first_line):
                         has_valid_pat_entitlement = True
                         tier = "community"
                         licensed_nodes = 2
-                    elif re.fullmatch(r"ex_ent_[0-9a-fA-F]{16,}", first_line):
-                        has_valid_pat_entitlement = True
-                        tier = "enterprise"
-                        licensed_nodes = 25
                     else:
                         tier = "community"
                         licensed_nodes = 0
@@ -1833,14 +1840,21 @@ webhook_secret =
                 )
             return (True, meta, "Verified offline Ed25519 Exultia license key.")
 
-        if tok and (
-            re.fullmatch(r"exultia_pat_[A-Za-z0-9._-]{16,}", tok)
-            or re.fullmatch(r"ex_ent_[0-9a-fA-F]{16,}", tok)
-        ):
+        if tok and re.fullmatch(r"exultia_pat_[A-Za-z0-9._-]{16,}", tok):
             return (True, meta, "Authenticated Exultia operator token configured.")
 
-        if not require_fleet_tier and tok and re.fullmatch(r"ex_free_[0-9a-fA-F]{16,}", tok):
-            return (True, meta, "Community API ID configured.")
+        if (
+            meta.get("verificationStatus") == "server_watermark_reported"
+            and str(meta.get("tier") or "").lower() in ("team", "enterprise", "fleet")
+            and str(meta.get("watermarkSignature") or "") not in ("", "unsigned_local")
+        ):
+            return (True, meta, "Verified server license watermark configured.")
+
+        if not require_fleet_tier and tok and (
+            re.fullmatch(r"ex_free_[0-9a-fA-F]{16,}", tok)
+            or re.fullmatch(r"ex_ent_[0-9a-fA-F]{16,}", tok)
+        ):
+            return (True, meta, "Community/API ID configured (unverified offline for fleet tier).")
 
         return (
             False,
@@ -1872,7 +1886,7 @@ webhook_secret =
             pass
         buf.clear()
 
-    def log_audit(self, action: str, cve_id: str, status: str, details: str, latency_ms: float = 0.0):
+    def log_audit(self, action: str, cve_id: str, status: str, details: str, latency_ms: float = 0.0, sync_cbom: bool = True):
         if getattr(self, "_daemon_dry_run", False):
             return
         entry = AuditEntry(
@@ -1902,12 +1916,19 @@ webhook_secret =
             "HOT_MITIGATION_",
             "ROLLBACK",
             "KERNEL_LIVEPATCH_",
-            "SHIRUDO_",
             "DRIFT_",
             "STAGED_PATCH_",
             "VENDOR_NATIVE_PATCH",
             "ATTESTATION_",
             "PROVENANCE_REJECTED",
+            "AUTO_PATCH_NON_REBOOT",
+            "SELF_UPDATE_",
+            "AI_SELF_HEAL",
+            "CANARY_HEALTH_BREACH",
+            "POST_REBOOT_VERIFY",
+            "STAGE_PATCH_",
+            "SEMANTIC_REJECTED",
+            "STRICT_PRIMITIVES_REJECTED",
         )):
             try:
                 sl_prefs = getattr(self, "sideloaded_preferences", None) or {}
@@ -1937,7 +1958,7 @@ webhook_secret =
                         buf.append((act_up, cve_id, status, details, ext_tpm, pcr_idx))
             except Exception:
                 pass
-        if not getattr(self, "_defer_cbom_sync", False) and not getattr(self, "_in_batch_tx", False):
+        if sync_cbom and not getattr(self, "_defer_cbom_sync", False) and not getattr(self, "_in_batch_tx", False):
             try:
                 self.generate_activity_cbom()
             except Exception:
@@ -1971,10 +1992,6 @@ webhook_secret =
         audits = self.get_all_audit_entries()[-250:]
         livepatches = self.livepatch_engine.get_active_livepatches()
         lp_caps = self.livepatch_engine.probe_kernel_capabilities()
-        try:
-            shirudo_st = query_shirudo_status()
-        except Exception:
-            shirudo_st = {"detected": False, "status": "not_installed", "lsm_attached": False, "enforcement_healthy": False, "tampered": False, "upatches_loaded": []}
         ev_chain = self.eventlog.verify_chain()
         tpm_caps = probe_tpm_capabilities()
         observed_host = capture_observed_host_state(distro, is_kernel=True)
@@ -2063,34 +2080,6 @@ webhook_secret =
                 "requiresReboot": bool(lp.get("requires_reboot", True)),
                 "nonCommercialOpenSource": True,
                 "appliedAt": lp.get("applied_at"),
-            })
-
-        # 2b. Delegated Shirudo Signed BPF Upatch Components (when Shirudo target present)
-        for sup in shirudo_st.get("upatches_loaded") or []:
-            sup_name = str(sup.get("name") or "upatch")
-            sup_ref = f"shirudo:upatch:{sup_name}"
-            dep_refs.append(sup_ref)
-            sup_ev = (
-                "FAILED"
-                if shirudo_st.get("tampered")
-                else ("REMEDIATION_VERIFIED" if shirudo_st.get("enforcement_healthy") and shirudo_st.get("upatches_measured_ok") else "MITIGATED")
-            )
-            if sup_ev in state_counts:
-                state_counts[sup_ev] += 1
-            components.append({
-                "bom-ref": sup_ref,
-                "type": "library",
-                "category": "shirudo-upatch",
-                "operationalDomain": "KERNEL",
-                "name": sup_name,
-                "version": str(shirudo_st.get("version_id") or "shirudo"),
-                "attachLocation": sup.get("location"),
-                "payloadSha256": sup.get("payload_sha256"),
-                "missedRuns": sup.get("missed_runs"),
-                "mapsCount": sup.get("n_maps"),
-                "status": sup.get("status", "success"),
-                "evidenceState": sup_ev,
-                "loadedAt": sup.get("loaded_at"),
             })
 
         # 3. Cryptographic State & Hot-Mitigation Snapshot Components
@@ -2184,9 +2173,6 @@ webhook_secret =
                     {"name": "exultia:staging_directory", "value": str(self.staging_dir)},
                     {"name": "exultia:scheduler_mode", "value": eff_sched_mode},
                     {"name": "exultia:kernel_livepatch_backend", "value": eff_klp_backend},
-                    {"name": "exultia:shirudo_detected", "value": str(bool(shirudo_st.get("detected", False))).lower()},
-                    {"name": "exultia:shirudo_verdict", "value": str(shirudo_st.get("status", "not_installed"))},
-                    {"name": "exultia:shirudo_lsm_attached", "value": str(bool(shirudo_st.get("lsm_attached", False))).lower()},
                     {"name": "exultia:eventlog_chain_head", "value": str(ev_chain.get("chain_head", ""))},
                     {"name": "exultia:eventlog_chain_intact", "value": str(bool(ev_chain.get("intact", True))).lower()},
                     {"name": "exultia:tpm_present", "value": str(bool(tpm_caps.get("tpm_present", False))).lower()},
@@ -2211,15 +2197,6 @@ webhook_secret =
                 "evidenceStateCounts": state_counts,
                 "observedHostState": observed_host,
                 "rollbackBenchmarksByClass": rollback_benchmarks,
-                "shirudoRuntime": {
-                    "detected": bool(shirudo_st.get("detected", False)),
-                    "status": shirudo_st.get("status", "not_installed"),
-                    "lsmAttached": bool(shirudo_st.get("lsm_attached", False)),
-                    "enforcementHealthy": bool(shirudo_st.get("enforcement_healthy", False)),
-                    "tampered": bool(shirudo_st.get("tampered", False)),
-                    "loadedUpatchesCount": int(shirudo_st.get("loaded_upatches_count") or 0),
-                    "tpmMeasuredOk": bool(shirudo_st.get("tpm_measured_ok", False)),
-                },
                 "attestationSummary": {
                     "eventlogEntries": int(ev_chain.get("entries") or 0),
                     "chainHead": ev_chain.get("chain_head"),
@@ -3925,7 +3902,6 @@ webhook_secret =
             "fullauto_confirmed",
             "kernel_livepatch_enabled",
             "kernel_livepatch_mode",
-            "shirudo_integration",
             "tpm_pcr_extend",
             "tpm_pcr_index",
             "ai_self_heal_mode",
@@ -5195,6 +5171,13 @@ webhook_secret =
                         all_pkgs_already_upgraded = bool(
                             pm_target_pkgs and all(pkg in step3_upgraded_pkgs for pkg in pm_target_pkgs)
                         )
+                        if getattr(self, "strict_primitives", False):
+                            msg_sp = f"strict_primitives enabled; refusing raw shell staged upgrade for {rec.patch_id}"
+                            self.log_audit("STRICT_PRIMITIVES_REJECTED", rec.cve_id, "BLOCKED", msg_sp, 0.0)
+                            rec.status = "blocked_strict_primitives"
+                            rec.evidence_state = "UNSUPPORTED"
+                            rec.applied_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                            continue
                         reused_cmd = all_pkgs_already_upgraded or (cmd_norm in step3_cmd_cache)
                         if not reused_cmd:
                             print(f"[Kinetic Patch Manager] Auto-patching non-reboot bundle {rec.patch_id} ({rec.package_name})...")
@@ -5227,17 +5210,8 @@ webhook_secret =
                             else:
                                 v_code, v_out = self.execute_shell(rec.verification_command, dry_run=False)
                                 step3_ver_cache[ver_norm] = (v_code, v_out)
-                            if (
-                                v_code != 0
-                                and pm_target_pkgs
-                                and installed_pkg_set
-                                and all(pkg in installed_pkg_set for pkg in pm_target_pkgs)
-                                and any(tok in ver_norm for tok in ("rpm -q", "dpkg-query", "apk info -e"))
-                                and not any(tok in ver_norm.lower() for tok in ("exultia", "/etc/", "sysctl", "sshd -t", "nginx -t", "visudo"))
-                            ):
-                                v_code, v_out = (0, f"verified mapped installed packages: {pm_target_pkgs}")
                         is_win_patch = rec.os_distro in ("windows", "windows-server") or "powershell" in rec.upgrade_command.lower() or "wusa" in rec.upgrade_command.lower()
-                        win_sim_bypass = platform.system() == "Windows" and (not is_win_patch or os.environ.get("KINETIC_TEST_MODE") == "1")
+                        win_sim_bypass = platform.system() == "Windows" and os.environ.get("KINETIC_TEST_MODE") == "1"
                         if (code == 0 and v_code == 0) or win_sim_bypass:
                             rec.status = "applied"
                             m_st_step2 = _matched_step2_states_for(rec)
@@ -5339,7 +5313,7 @@ webhook_secret =
                         if code == 0 and rec.verification_command and rec.verification_command != "true":
                             v_code, v_out = self.execute_shell(rec.verification_command, dry_run=False)
                         is_win_patch = rec.os_distro in ("windows", "windows-server") or "powershell" in rec.upgrade_command.lower() or "wusa" in rec.upgrade_command.lower()
-                        win_sim_bypass = platform.system() == "Windows" and (not is_win_patch or os.environ.get("KINETIC_TEST_MODE") == "1")
+                        win_sim_bypass = platform.system() == "Windows" and os.environ.get("KINETIC_TEST_MODE") == "1"
                         if (code == 0 and v_code == 0) or win_sim_bypass:
                             rec.status = "applied_reboot_scheduled"
                             rec.evidence_state = "PENDING_REBOOT"
@@ -6518,6 +6492,7 @@ webhook_secret =
             expected_feed="vantage-patches",
             state_path=self.config_dir / "feed_seq_vantage.json",
             allow_unkeyed=False,
+            item_ids=[str((p or {}).get("id") or "") for p in (payload.get("patches") or []) if isinstance(p, dict)],
         )
         if not fm_ok:
             raise ValueError(f"Mirror inner feedMetadata verification failed ({base}): {fm_msg}")
@@ -6632,6 +6607,9 @@ webhook_secret =
                     if tech_filter and not kp.matches_tech(tech_filter):
                         continue
                     primary_patches.append(kp)
+            else:
+                used_local_primary = True
+                self._emit_notice(f"[Kinetic] Error: Local feed file not found: {clean_fp}\n")
 
         operator_key = str(
             token
@@ -6747,21 +6725,50 @@ webhook_secret =
                         if "gzip" in enc or raw_bytes[:2] == b"\x1f\x8b":
                             raw_bytes = gzip.decompress(raw_bytes)
                         payload = json.loads(raw_bytes.decode("utf-8"))
-                        if isinstance(payload, dict) and isinstance(payload.get("keyDelegation"), dict):
-                            kd_ok, kd_msg = ProvenanceVerifier.verify_and_apply_key_delegation(
+                        raw_payload_patches = (
+                            payload
+                            if isinstance(payload, list)
+                            else (payload.get("patches") or payload.get("advisories") or [])
+                        )
+                        has_key_delegation = isinstance(payload, dict) and isinstance(payload.get("keyDelegation"), dict)
+                        if has_key_delegation:
+                            kd_pre_ok, kd_pre_msg = ProvenanceVerifier.verify_and_apply_key_delegation(
                                 payload,
                                 state_path=self.config_dir / "trusted_keys.json",
+                                persist=False,
+                                apply_global=True,
                             )
-                            if not kd_ok:
-                                raise ValueError(f"Feed keyDelegation verification failed: {kd_msg}")
+                            if not kd_pre_ok:
+                                raise FeedIntegrityError(f"Feed keyDelegation verification failed: {kd_pre_msg}")
                         if isinstance(payload, dict) and isinstance(payload.get("feedMetadata"), dict):
                             m_ok, m_msg = ProvenanceVerifier.verify_feed_metadata(
                                 payload["feedMetadata"],
                                 state_path=self.config_dir / "feed_seq_vantage.json",
                                 allow_unkeyed=False,
+                                item_ids=[str((p or {}).get("id") or "") for p in raw_payload_patches if isinstance(p, dict)],
                             )
                             if not m_ok:
-                                raise ValueError(f"Feed metadata verification failed: {m_msg}")
+                                raise FeedIntegrityError(f"Feed metadata verification failed: {m_msg}")
+                        elif (
+                            not used_local_primary
+                            and not cve_filter
+                            and not tech_filter
+                            and not bundle_id
+                            and (
+                                os.environ.get("EXULTIA_STRICT_FEED_METADATA") == "1"
+                                or (self.config_dir / "feed_seq_vantage.json").is_file()
+                            )
+                        ):
+                            raise FeedIntegrityError("Missing required signed tuf-feed-v1 feedMetadata (anti-strip protection)")
+                        if has_key_delegation:
+                            kd_ok, kd_msg = ProvenanceVerifier.verify_and_apply_key_delegation(
+                                payload,
+                                state_path=self.config_dir / "trusted_keys.json",
+                                persist=True,
+                                apply_global=True,
+                            )
+                            if not kd_ok:
+                                raise FeedIntegrityError(f"Feed keyDelegation persistence failed: {kd_msg}")
                         if isinstance(payload, dict) and isinstance(payload.get("licenseWatermark"), dict):
                             try:
                                 _atomic_write_text(
@@ -6778,10 +6785,14 @@ webhook_secret =
                             raw_patches = self._merge_same_day_vantage_items(raw_patches)
                         if not cve_filter and not tech_filter and not bundle_id and raw_patches:
                             try:
+                                cache_doc: Dict[str, Any] = {"patches": raw_patches}
+                                if isinstance(payload, dict) and isinstance(payload.get("feedMetadata"), dict):
+                                    cache_doc["feedMetadata"] = payload["feedMetadata"]
                                 _atomic_write_text(
                                     cache_file,
-                                    json.dumps({"patches": raw_patches}, separators=(",", ":")),
+                                    json.dumps(cache_doc, separators=(",", ":")),
                                 )
+                                del cache_doc
                                 resp_etag = str(response.headers.get("ETag") or "").strip()
                                 if resp_etag:
                                     _atomic_write_text(
@@ -6792,6 +6803,8 @@ webhook_secret =
                             except Exception:
                                 pass
                         primary_patches = [KineticPatch.from_dict(p, default_feed_source="primary") for p in raw_patches]
+                        del raw_patches
+                        del payload
             except urllib.error.HTTPError as http_err:
                 if http_err.code == 304 and cache_file.is_file():
                     print("[Kinetic] Feed unchanged (HTTP 304 Not Modified); reusing verified local cache.")
@@ -6839,6 +6852,8 @@ webhook_secret =
                     else:
                         self._emit_notice(f"[Kinetic] Notice: Could not reach live feed ({safe_err}). Using verified baseline feed.\n")
                         primary_patches = [KineticPatch.from_dict(p, default_feed_source="primary") for p in DEFAULT_FALLBACK_PATCHES]
+            except FeedIntegrityError:
+                raise
             except Exception as e:
                 safe_err = redact_secret(str(e))
                 mirrored = (
@@ -6858,7 +6873,7 @@ webhook_secret =
 
         # If a specific UVI or CVE identifier was requested and not yet in primary_patches,
         # query the Vantage /api/threat-feed endpoint directly and synthesize its kinetic mitigation.
-        if cve_filter and not any(p.matches_identifier(cve_filter) for p in primary_patches):
+        if not used_local_primary and cve_filter and not any(p.matches_identifier(cve_filter) for p in primary_patches):
             if feed_url and (feed_url.startswith("http://") or feed_url.startswith("https://")):
                 parsed_u = urllib.parse.urlsplit(feed_url)
                 base_origin = f"{parsed_u.scheme}://{parsed_u.netloc}"
@@ -7146,7 +7161,7 @@ webhook_secret =
                 flags=re.IGNORECASE,
             )
             out = re.sub(
-                r"(https?://)[^/\s:@]+:[^/\s@]+@",
+                r"((?:https?|postgres(?:ql)?|mysql|mariadb|redis|rediss|mongodb(?:\+srv)?|amqps?|ssh|s?ftp)://)[^/\s:@]+:[^/\s@]+@",
                 lambda m: (stats.__setitem__("secrets_masked", stats["secrets_masked"] + 1) or f"{m.group(1)}<SECRET_REDACTED>@"),
                 out,
                 flags=re.IGNORECASE,
@@ -7158,19 +7173,80 @@ webhook_secret =
                 flags=re.IGNORECASE,
             )
             out = re.sub(
-                r"\b(?:GITHUB_TOKEN|DB_PASSWORD|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|NPM_TOKEN|EXULTIA_[A-Z0-9_]*(?:KEY|TOKEN|SECRET)|password|passwd|token|secret|api[_-]?key|authorization)\s*[:=]\s*(['\"]?)[^\s'\"]+\1",
+                r"\b(?:[A-Z0-9_]*(?:PASSWORD|PASSWD|TOKEN|SECRET|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY)|password|passwd|token|secret|api[_-]?key|authorization)\s*[:=]\s*(['\"]?)[^\s'\"]+\1",
                 _mask_secret,
                 out,
                 flags=re.IGNORECASE,
             )
+            out = re.sub(
+                r"\b(?:exultia_pat_[A-Za-z0-9._-]{8,}|ex_ent_[0-9a-fA-F]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9._-]{16,}|AKIA[0-9A-Z]{16})\b",
+                _mask_secret,
+                out,
+            )
 
-            # 2. Mask hostname if present
-            host_str = platform.node().strip()
-            if host_str and len(host_str) >= 3 and host_str.lower() not in ("localhost", "debian", "ubuntu", "linux"):
-                if host_str in out:
-                    htok = _get_token("HOST", host_str)
-                    out = out.replace(host_str, htok)
-                    stats["hosts_masked"] += 1
+            # 2. Mask hostname & FQDN case-insensitively if present
+            import socket as _socket
+            host_candidates = [platform.node().strip()]
+            try:
+                _fqdn = _socket.getfqdn().strip()
+                if _fqdn and _fqdn not in host_candidates:
+                    host_candidates.append(_fqdn)
+            except Exception:
+                pass
+            for host_str in host_candidates:
+                if host_str and len(host_str) >= 3 and host_str.lower() not in ("localhost", "debian", "ubuntu", "linux"):
+                    h_re = re.compile(re.escape(host_str), re.IGNORECASE)
+                    if h_re.search(out):
+                        htok = _get_token("HOST", host_str)
+                        out = h_re.sub(htok, out)
+                        stats["hosts_masked"] += 1
+
+            # 2b. Mask non-loopback, non-exultia.tech URI hostnames and standalone internal FQDNs
+            def _mask_uri_host(m: re.Match) -> str:
+                pfx, host_val = m.group(1), m.group(2)
+                low_h = host_val.lower()
+                if low_h in ("localhost", "127.0.0.1", "0.0.0.0", "exultia.tech") or low_h.endswith(".exultia.tech") or low_h.startswith("<"):
+                    return m.group(0)
+                stats["hosts_masked"] += 1
+                return f"{pfx}{_get_token('HOST', host_val)}"
+
+            out = re.sub(
+                r"((?:https?|postgres(?:ql)?|mysql|mariadb|redis|rediss|mongodb(?:\+srv)?|amqps?|ssh|s?ftp)://(?:[^/\s@]+@)?)([A-Za-z0-9._-]+)",
+                _mask_uri_host,
+                out,
+                flags=re.IGNORECASE,
+            )
+
+            def _mask_internal_fqdn(m: re.Match) -> str:
+                stats["hosts_masked"] += 1
+                return _get_token("HOST", m.group(0))
+
+            out = re.sub(
+                r"\b[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:internal|corp|local|lan|intranet|private|localdomain)\b",
+                _mask_internal_fqdn,
+                out,
+                flags=re.IGNORECASE,
+            )
+
+            # 2c. Mask prose usernames (e.g. "for user alice", "account bob")
+            _non_user_words = {
+                "root", "nobody", "mode", "space", "agent", "config", "data", "file", "dir",
+                "group", "id", "name", "not", "is", "in", "on", "to", "the", "a", "an",
+                "has", "does", "error", "failed", "found", "only", "with", "from", "into",
+            }
+            def _mask_prose_user(m: re.Match) -> str:
+                lbl, uname = m.group(1), m.group(2)
+                if uname.lower() in _non_user_words or uname.startswith("<"):
+                    return m.group(0)
+                stats["paths_masked"] += 1
+                return f"{lbl} {_get_token('USER', uname)}"
+
+            out = re.sub(
+                r"\b(for\s+user|user|username|account)\s+([a-zA-Z0-9._-]{2,32})\b",
+                _mask_prose_user,
+                out,
+                flags=re.IGNORECASE,
+            )
 
             # 3. Mask IPv4 & IPv6 addresses (excluding loopback 127.0.0.1 / 0.0.0.0 / ::1)
             def _mask_ip(m: re.Match) -> str:
@@ -7209,24 +7285,38 @@ webhook_secret =
 
             out = re.sub(r"/home/([a-zA-Z0-9._-]+)", _mask_user, out)
 
-            # 5. Tokenize custom/non-standard directory paths while keeping leaf filename for redirection synthesis
+            _sensitive_leaf_re = re.compile(
+                r"^(?:\.env(?:\.[a-z0-9._-]+)?|id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|id_ecdsa(?:\.pub)?|credentials(?:\.json)?|secrets?\.ya?ml|secrets?\.json|shadow|gshadow|master\.passwd)$|(?:\.pem|\.key|\.p12|\.pfx)$",
+                re.IGNORECASE,
+            )
+
+            # 5. Tokenize custom/non-standard directory paths (and sensitive leaf filenames)
             def _mask_path(m: re.Match) -> str:
                 full_p = m.group(0)
                 if full_p in standard_system_dirs:
                     return full_p
                 parent = str(Path(full_p).parent).replace("\\", "/")
                 leaf = Path(full_p).name
+                safe_leaf = _get_token("FILE", leaf) if _sensitive_leaf_re.search(leaf) else leaf
                 if parent in standard_system_dirs:
-                    return full_p
+                    return f"{parent}/{safe_leaf}" if safe_leaf != leaf else full_p
                 if parent and parent != "/" and not parent.startswith("<PATH_"):
                     ptok = _get_token("PATH", parent)
                     stats["paths_masked"] += 1
-                    return f"{ptok}/{leaf}"
-                return full_p
+                    return f"{ptok}/{safe_leaf}"
+                return f"/{safe_leaf}" if safe_leaf != leaf else full_p
 
-            out = re.sub(r"/(?:[a-zA-Z0-9_.\-]+/)+[a-zA-Z0-9_.\-]+", _mask_path, out)
+            out = re.sub(r"/(?:[a-zA-Z0-9_.\-<>]+/)+[a-zA-Z0-9_.\-]+", _mask_path, out)
 
-            # 6. Tokenize Windows custom directory paths (e.g. C:\ProgramData\exultia\custom\rule.reg)
+            # 6. Mask C:\Users\<user> and tokenize Windows custom directory paths
+            def _mask_win_user(m: re.Match) -> str:
+                u_val = m.group(2)
+                utok = _get_token("USER", u_val)
+                stats["paths_masked"] += 1
+                return f"{m.group(1)}{utok}"
+
+            out = re.sub(r"([A-Za-z]:\\Users\\)([^\\\s]+)", _mask_win_user, out, flags=re.IGNORECASE)
+
             standard_win_dirs = {
                 r"c:\windows", r"c:\windows\system32", r"c:\windows\temp", r"c:\windows\syswow64",
             }
@@ -7238,14 +7328,15 @@ webhook_secret =
                 parts = full_wp.rsplit("\\", 1)
                 if len(parts) == 2:
                     parent_wp, leaf_wp = parts[0], parts[1]
+                    safe_leaf = _get_token("FILE", leaf_wp) if _sensitive_leaf_re.search(leaf_wp) else leaf_wp
                     if parent_wp.lower() in standard_win_dirs:
-                        return full_wp
+                        return f"{parent_wp}\\{safe_leaf}" if safe_leaf != leaf_wp else full_wp
                     ptok = _get_token("PATH", parent_wp)
                     stats["paths_masked"] += 1
-                    return f"{ptok}\\{leaf_wp}"
+                    return f"{ptok}\\{safe_leaf}"
                 return full_wp
 
-            out = re.sub(r"\b[A-Za-z]:\\(?:[a-zA-Z0-9_.\-]+\\)+[a-zA-Z0-9_.\-]+", _mask_win_path, out)
+            out = re.sub(r"\b[A-Za-z]:\\(?:[a-zA-Z0-9_.\-<>]+\\)+[a-zA-Z0-9_.\-]+", _mask_win_path, out)
             return out
 
         red_cmd = _scrub_text(cmd)
@@ -7361,8 +7452,17 @@ webhook_secret =
         # Enforce strict per-binary argument restrictions on remote AI-repaired commands (M6)
         if any(str(a).startswith(("http://", "https://", "ftp://")) for a in rest):
             return None
+        if prog in ("apt-get", "dnf", "yum", "zypper", "apk", "pacman", "pkg"):
+            blocked_verbs = {"remove", "purge", "autoremove", "erase", "del", "uninstall", "-R", "-Rns", "-Rs"}
+            if any(str(a) in blocked_verbs or str(a).startswith("-R") for a in rest):
+                return None
         if prog == "apt-get" and any(a in ("-o", "--option", "--force-yes") or str(a).startswith("-o=") for a in rest):
             return None
+        if prog == "sshd":
+            if not rest or rest[0] not in ("-t", "-T"):
+                return None
+            if len(rest) > 1 and not (len(rest) == 3 and rest[1] == "-f" and rest[2].startswith("/etc/ssh/")):
+                return None
         if prog == "systemctl":
             allowed_ctl = {"reload", "restart", "try-restart", "status", "is-active", "daemon-reload"}
             if not rest or rest[0] not in allowed_ctl:
@@ -7771,8 +7871,9 @@ webhook_secret =
                             }
             except Exception as e:
                 sys.stderr.write(f"  [Kinetic Neural Healer] Notice: Custom neural endpoint ({custom_endpoint}) unreachable ({e}); falling back to local reflex core.\n")
-                baseline["heal_source"] = "local_reflex"
-                return baseline
+            baseline["heal_source"] = "local_reflex"
+            baseline["neural_destination"] = f"corporate-custom-fallback ({custom_endpoint})"
+            return baseline
 
         # 2. Default Exultia Neural Self-Heal Relay
         payload = {
@@ -8353,9 +8454,9 @@ webhook_secret =
         tgt_t = cls._kernel_numeric_tuple(target_version)
         if not cur_t or not tgt_t:
             return False
-        # When uname -r lacks Ubuntu's trailing '.<upload>' (4 components vs 5), compare ABI prefix length
+        # When uname -r lacks Ubuntu's trailing '.<upload>' (4 components vs 5), require strictly newer ABI prefix
         if "-" in cur_kernel and len(cur_t) == 4 and len(tgt_t) == 5 and "." in target_version.split("-", 1)[-1]:
-            return cur_t >= tgt_t[:4]
+            return cur_t > tgt_t[:4]
         max_len = max(len(cur_t), len(tgt_t))
         return (cur_t + (0,) * (max_len - len(cur_t))) >= (tgt_t + (0,) * (max_len - len(tgt_t)))
 
@@ -8546,10 +8647,14 @@ webhook_secret =
             return False
 
         is_win_indicator_patch = False
-        if platform.system() == "Windows" and getattr(patch, "indicator_type", "") in (
-            "ip_blocklist",
-            "phishing_domains",
-            "threatfox_iocs",
+        if (
+            platform.system() == "Windows"
+            and getattr(patch, "indicator_type", "") in (
+                "ip_blocklist",
+                "phishing_domains",
+                "threatfox_iocs",
+            )
+            and not (patch.hot_mitigation and patch.hot_mitigation.commands)
         ):
             is_win_indicator_patch = True
             win_block_dir = self.base_dir / "blocklists"
@@ -8557,6 +8662,7 @@ webhook_secret =
                 win_block_dir.mkdir(parents=True, exist_ok=True)
             day_tag = str(getattr(patch, "published_at", "2026-10-23"))[:10]
             safe_day_tag = re.sub(r"[^0-9A-Za-z_-]", "", day_tag) or "latest"
+            day_tag = safe_day_tag
             inds = [str(x).strip() for x in (getattr(patch, "indicators", []) or []) if str(x).strip()]
             win_hosts_path = Path(r"C:\Windows\System32\drivers\etc\hosts")
 
@@ -8565,11 +8671,15 @@ webhook_secret =
                 from .models import _extract_ipv4_from_indicator
                 valid_inds = []
                 for raw_ip in inds:
-                    cand = _extract_ipv4_from_indicator(raw_ip) or raw_ip
+                    cand = _extract_ipv4_from_indicator(raw_ip)
+                    if not cand:
+                        continue
                     try:
-                        ipaddress.ip_network(cand, strict=False)
-                        if cand not in valid_inds:
-                            valid_inds.append(cand)
+                        net = ipaddress.ip_network(cand, strict=False)
+                        if not net.is_global or net.prefixlen < 8:
+                            continue
+                        if str(net) not in valid_inds:
+                            valid_inds.append(str(net))
                     except ValueError:
                         continue
                 win_list = win_block_dir / f"ipsum-{day_tag}.list"
@@ -8581,8 +8691,8 @@ webhook_secret =
                 patch.hot_mitigation.commands = [
                     f'netsh advfirewall firewall delete rule name="{rule_in}" >nul 2>&1 || ver >nul',
                     f'netsh advfirewall firewall delete rule name="{rule_out}" >nul 2>&1 || ver >nul',
-                    f'netsh advfirewall firewall add rule name="{rule_in}" dir=in action=block remoteip={remote_ips} >nul 2>&1 || ver >nul',
-                    f'netsh advfirewall firewall add rule name="{rule_out}" dir=out action=block remoteip={remote_ips} >nul 2>&1 || ver >nul',
+                    f'netsh advfirewall firewall add rule name="{rule_in}" dir=in action=block remoteip={remote_ips}',
+                    f'netsh advfirewall firewall add rule name="{rule_out}" dir=out action=block remoteip={remote_ips}',
                 ]
                 patch.hot_mitigation.verification_command = (
                     f'if exist "{win_list}" (findstr /R "[0-9]" "{win_list}" >nul) else (exit /b 1)'
@@ -8666,9 +8776,9 @@ webhook_secret =
                 patch.hot_mitigation.commands = [
                     f'netsh advfirewall firewall delete rule name="{rule_in}" >nul 2>&1 || ver >nul',
                     f'netsh advfirewall firewall delete rule name="{rule_out}" >nul 2>&1 || ver >nul',
-                    f'netsh advfirewall firewall add rule name="{rule_in}" dir=in action=block remoteip={remote_ips} >nul 2>&1 || ver >nul',
-                    f'netsh advfirewall firewall add rule name="{rule_out}" dir=out action=block remoteip={remote_ips} >nul 2>&1 || ver >nul',
-                    f'ipconfig /flushdns >nul 2>&1 || ver >nul',
+                    f'netsh advfirewall firewall add rule name="{rule_in}" dir=in action=block remoteip={remote_ips}',
+                    f'netsh advfirewall firewall add rule name="{rule_out}" dir=out action=block remoteip={remote_ips}',
+                    'ipconfig /flushdns >nul 2>&1',
                 ]
                 patch.hot_mitigation.verification_command = (
                     f'if exist "{win_list}" (if exist "{sinkhole_file}" (exit /b 0) else (exit /b 1)) else (exit /b 1)'
@@ -9185,8 +9295,10 @@ webhook_secret =
                     code, out = self.execute_shell(snap.rollback_command)
                 if invokes_xul and getattr(self, "_in_batch_tx", False):
                     self.flush_batch_state(reload_from_disk=False)
-                if code != 0 and platform.system() != "Windows" and not quiet:
-                    print(f"[Kinetic] Warning: Rollback command returned {code}: {out}")
+                if code != 0 and platform.system() != "Windows":
+                    if not quiet:
+                        print(f"[Kinetic] [FAIL] Rollback command returned {code}: {out}")
+                    success = False
 
             if snap.backup_path and Path(snap.backup_path).exists() and not str(snap.target_path).startswith("pkg:"):
                 try:
@@ -9222,8 +9334,9 @@ webhook_secret =
                             print(f"[Kinetic] Cleaned up created dropin: {snap.target_path}")
                 except Exception as e:
                     print(f"[Kinetic] Error removing file {snap.target_path}: {e}")
+                    success = False
 
-            snap.status = "rolled_back"
+            snap.status = "rolled_back" if success else "rollback_failed"
 
         latency = (time.perf_counter() - t_exec) * 1000
         primary_rb_class = getattr(target_snaps[0], "rollback_class", "config_file")
@@ -9235,7 +9348,10 @@ webhook_secret =
         if not getattr(self, "_in_batch_tx", False):
             self.record_rollback_metric(primary_rb_class, latency, success)
         if not quiet:
-            print(f"[Kinetic] [PASS] Atomic rollback [{primary_rb_class}] completed in {latency:.2f}ms. Host returned to verified baseline.")
+            if success:
+                print(f"[Kinetic] [PASS] Atomic rollback [{primary_rb_class}] completed in {latency:.2f}ms. Host returned to verified baseline.")
+            else:
+                print(f"[Kinetic] [FAILED] Atomic rollback [{primary_rb_class}] encountered errors in {latency:.2f}ms; host baseline NOT fully restored.")
         self.log_audit("ROLLBACK", target_snaps[0].cve_id, "SUCCESS" if success else "PARTIAL", f"Rolled back {len(target_snaps)} snapshot(s) [{primary_rb_class}]", latency)
         return success
 
@@ -9548,7 +9664,6 @@ webhook_secret =
         lp_caps = self.livepatch_engine.probe_kernel_capabilities()
         ev_chain = self.eventlog.verify_chain()
         tpm_caps = probe_tpm_capabilities()
-        shirudo_st = lp_caps.get("shirudo") if isinstance(lp_caps.get("shirudo"), dict) else {}
 
         prefs_sanitized = dict(getattr(self, "sideloaded_preferences", None) or {})
         policy_sanitized = policy.to_dict()
@@ -9557,6 +9672,13 @@ webhook_secret =
                 prefs_sanitized[pk] = mask_proxy_url(str(prefs_sanitized[pk]))
             if policy_sanitized.get(pk):
                 policy_sanitized[pk] = mask_proxy_url(str(policy_sanitized[pk]))
+        for sk in ("operator_token", "ai_api_key", "webhook_secret", "provenance_hmac_key", "license_key"):
+            if prefs_sanitized.get(sk):
+                _sv = str(prefs_sanitized[sk])
+                prefs_sanitized[sk] = f"***redacted:{hashlib.sha256(_sv.encode('utf-8')).hexdigest()[:8]}"
+            if policy_sanitized.get(sk):
+                _sv = str(policy_sanitized[sk])
+                policy_sanitized[sk] = f"***redacted:{hashlib.sha256(_sv.encode('utf-8')).hexdigest()[:8]}"
 
         res_dict: Dict[str, Any] = {
             "exultia_version": __version__,
@@ -9577,14 +9699,6 @@ webhook_secret =
             "deferred_off_peak_count": len([s for s in staged if s.status == "deferred_off_peak"]),
             "active_kernel_livepatches": self.livepatch_engine.get_active_livepatches(),
             "kernel_livepatch_capabilities": lp_caps,
-            "shirudo": {
-                "detected": bool(shirudo_st.get("detected", False)),
-                "status": shirudo_st.get("status", "not_installed"),
-                "lsm_attached": bool(shirudo_st.get("lsm_attached", False)),
-                "enforcement_healthy": bool(shirudo_st.get("enforcement_healthy", False)),
-                "tampered": bool(shirudo_st.get("tampered", False)),
-                "loaded_upatches_count": int(shirudo_st.get("loaded_upatches_count") or 0),
-            },
             "attestation": {
                 "eventlog_entries": int(ev_chain.get("entries") or 0),
                 "chain_head": ev_chain.get("chain_head"),
@@ -9688,18 +9802,26 @@ webhook_secret =
                         print(f"[Kinetic Upgrade] [PROVENANCE_REJECTED] {p.cve_id}: {prov_msg}")
                         self.log_audit("PROVENANCE_REJECTED", p.cve_id, "FAILED", prov_msg, 0.0)
                         continue
+                    sem_cmds = list(p.hot_mitigation.commands or []) if p.hot_mitigation else []
+                    if not sem_cmds and p.package_upgrade and p.package_upgrade.upgrade_command:
+                        sem_cmds = [p.package_upgrade.upgrade_command]
                     sem_check = validate_patch_semantics(
                         cve_id=p.cve_id,
                         title=p.title,
-                        commands=list(p.hot_mitigation.commands or []) if p.hot_mitigation else [],
+                        commands=sem_cmds,
                         verification_command=(p.hot_mitigation.verification_command or "") if p.hot_mitigation else "",
                         expression_rule_id=getattr(p, "expression_rule_id", "") or "",
                         target_os=(p.affected_distros[0] if p.affected_distros else self.detect_host_os()),
                     )
-                    if not sem_check["passed"]:
-                        sem_msg = "; ".join(sem_check.get("reasons") or ["Semantic gate rejected bundle"])
+                    if not sem_check["passed"] or sem_check.get("resultingState") in ("NOT_APPLICABLE", "INSUFFICIENT_EVIDENCE", "UNSUPPORTED"):
+                        sem_msg = "; ".join(sem_check.get("reasons") or [f"Semantic state {sem_check.get('resultingState')} rejected bundle"])
                         print(f"[Kinetic Upgrade] [SEMANTIC_REJECTED] {p.cve_id}: {sem_msg}")
                         self.log_audit("SEMANTIC_REJECTED", p.cve_id, "FAILED", sem_msg, 0.0)
+                        continue
+                    if getattr(self, "strict_primitives", False) and not getattr(p, "primitives", None):
+                        msg_sp = f"strict_primitives enabled; refusing raw shell upgrade for {p.cve_id}"
+                        print(f"[Kinetic Upgrade] [STRICT_PRIMITIVES_REJECTED] {msg_sp}")
+                        self.log_audit("STRICT_PRIMITIVES_REJECTED", p.cve_id, "BLOCKED", msg_sp, 0.0)
                         continue
 
                 upgrade_cmd = ""
@@ -9777,7 +9899,7 @@ webhook_secret =
                 if code == 0 and ver_cmd and ver_cmd != "true":
                     v_code, v_out = self.execute_shell(ver_cmd, dry_run=dry_run)
                 is_win_patch = any("windows" in str(d).lower() for d in (p.affected_distros or [])) or "powershell" in upgrade_cmd.lower() or "wusa" in upgrade_cmd.lower()
-                win_sim_bypass = platform.system() == "Windows" and (not is_win_patch or os.environ.get("KINETIC_TEST_MODE") == "1")
+                win_sim_bypass = platform.system() == "Windows" and os.environ.get("KINETIC_TEST_MODE") == "1"
                 if (code == 0 and v_code == 0) or dry_run or win_sim_bypass:
                     print(f"[Kinetic Upgrade] [PASS] Successfully applied & verified package upgrade for {pkg_name}")
                     success_count += 1
@@ -9808,6 +9930,36 @@ webhook_secret =
         safe_cve = re.sub(r"[^A-Za-z0-9._:-]", "", norm_cve)[:64] or "UNKNOWN-CVE"
         patches = self.fetch_feed(feed_url=feed_url, cve_filter=norm_cve) if cve_id else []
         target = next((p for p in patches if p.matches_identifier(norm_cve)), None)
+
+        if target is not None:
+            prov_ok, prov_msg = ProvenanceVerifier.verify_patch(target)
+            if not prov_ok:
+                rej_cmd = f'echo "PROVENANCE_REJECTED: {safe_cve} failed signature verification" >&2; exit 2'
+                return {
+                    "cve_id": safe_cve,
+                    "found": False,
+                    "evidence_state": "PROVENANCE_REJECTED",
+                    "error": f"PROVENANCE_REJECTED: {prov_msg}",
+                    "title": target.title,
+                    "short_tech": getattr(target, "short_tech", "unknown"),
+                    "technology": getattr(target, "technology", "unknown"),
+                    "fix_summary": f"PROVENANCE_REJECTED: {prov_msg}",
+                    "expression_rule_id": getattr(target, "expression_rule_id", ""),
+                    "fbom_id": getattr(target, "fbom_id", "") or f"FBOM-{safe_cve}",
+                    "format": output_format,
+                    "posix_script": f"#!/bin/sh\nset -eu\n{rej_cmd}\n" if output_format in ("posix", "sh", "both") else None,
+                    "ansible_playbook": (
+                        "---\n"
+                        f"- name: Exultia Provenance Rejected Stub — {safe_cve}\n"
+                        "  hosts: all\n"
+                        "  tasks:\n"
+                        f"    - name: Abort compilation due to failed provenance check for {safe_cve}\n"
+                        "      ansible.builtin.fail:\n"
+                        f"        msg: \"PROVENANCE_REJECTED: {safe_cve}\"\n"
+                    ) if output_format in ("ansible", "yaml", "both") else None,
+                    "verification_command": "false",
+                    "rollback_command": "true",
+                }
 
         commands = list(target.hot_mitigation.commands) if (target and target.hot_mitigation and target.hot_mitigation.commands) else []
         if not commands and target and target.package_upgrade and target.package_upgrade.upgrade_command:

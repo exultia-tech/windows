@@ -365,7 +365,9 @@ def find_fail_closed_violations(commands: List[str]) -> List[str]:
             trimmed = seg.strip()
             if not trimmed or trimmed.startswith("#"):
                 continue
-            if MANDATORY_ENFORCEMENT_RE.search(trimmed) and re.search(r"\|\|\s*true\b", trimmed, re.IGNORECASE):
+            if MANDATORY_ENFORCEMENT_RE.search(trimmed) and re.search(
+                r"\|\|\s*(?:true\b|:(?:\s|$|[;&)])|exit\s+0\b)", trimmed, re.IGNORECASE
+            ):
                 violations.append(trimmed[:140])
     return violations
 
@@ -381,21 +383,25 @@ def find_sysctl_persistence_divergence(commands: List[str], verification_command
         return []
 
     normalized = joined.replace("\\n", "\n")
+    _sysctl_roots = {"kernel", "net", "vm", "fs", "user", "dev", "crypto", "abi", "debug", "sunrpc"}
     written_keys: List[str] = []
-    for m in re.finditer(r"^\s*([a-z][a-z0-9_]*(?:\.[a-z0-9_-]+)+)\s*=\s*[^\s#]+", normalized, re.MULTILINE):
+    for m in re.finditer(
+        r"(?:^|[\"'`\s])([a-z][a-z0-9_]*(?:\.[a-z0-9_-]+)+)\s*=\s*[^\s#'\"]+",
+        normalized,
+        re.MULTILINE,
+    ):
         key = m.group(1).strip()
-        if key and key not in written_keys:
+        if key and key.split(".", 1)[0] in _sysctl_roots and key not in written_keys:
             written_keys.append(key)
 
     if not written_keys:
         return []
 
+    _suppression_re = re.compile(r"\|\|\s*(?:true\b|:(?:\s|$|[;&)])|exit\s+0\b)", re.IGNORECASE)
     has_full_reload = False
     for raw_cmd in commands or []:
         for seg in re.split(r"\r?\n|&&", str(raw_cmd)):
-            if re.search(r"\bsysctl\s+(?:--system|-p)\b", seg, re.IGNORECASE) and not re.search(
-                r"\|\|\s*true\b", seg, re.IGNORECASE
-            ):
+            if re.search(r"\bsysctl\s+(?:--system|-p)\b", seg, re.IGNORECASE) and not _suppression_re.search(seg):
                 has_full_reload = True
                 break
         if has_full_reload:
@@ -409,7 +415,7 @@ def find_sysctl_persistence_divergence(commands: List[str], verification_command
             live_applied = False
             for raw_cmd in commands or []:
                 for seg in re.split(r"\r?\n|&&", str(raw_cmd)):
-                    if pat.search(seg) and not re.search(r"\|\|\s*true\b", seg, re.IGNORECASE):
+                    if pat.search(seg) and not _suppression_re.search(seg):
                         live_applied = True
                         break
                 if live_applied:
@@ -887,7 +893,7 @@ def validate_patch_semantics(
             "sysctlDivergenceKeys": [],
         }
 
-    # 4. General Linux Kernel CVE guard: reject generic hardening substitution
+    # 4. General Linux Kernel CVE guard: reject generic hardening substitution & no-op commands
     if is_linux_kernel_cve and has_generic_hardening and not SPECIFIC_KERNEL_MITIGATION_RE.search(cmds_text):
         return {
             "passed": False,
@@ -902,6 +908,37 @@ def validate_patch_semantics(
             "resultingState": "UNSUPPORTED",
             "reasons": [
                 f"Generic sysctl/service hardening does not mitigate or remediate Linux kernel advisory {cve_upper}."
+            ],
+            "failClosedViolations": fail_closed_violations,
+            "sysctlDivergenceKeys": sysctl_divergence_keys,
+        }
+    if (
+        is_linux_kernel_cve
+        and not livepatch_verified
+        and not kernel_upgrade_executed
+        and not (
+            SPECIFIC_KERNEL_MITIGATION_RE.search(cmds_text)
+            or KERNEL_PKG_UPGRADE_RE.search(cmds_text)
+            or IPV4_OPTIONS_NFT_RE.search(cmds_text)
+            or IPV4_OPTIONS_IPTABLES_RE.search(cmds_text)
+            or MANDATORY_ENFORCEMENT_RE.search(cmds_text)
+            or "/etc/sysctl.d/" in cmds_text
+            or "/etc/modprobe.d/" in cmds_text
+        )
+    ):
+        return {
+            "passed": False,
+            "classification": {
+                "inference": "FAILED",
+                "execution": exec_status,
+                "hardening": "NOT_APPLICABLE",
+                "cveMitigation": "FAILED",
+                "cveRemediation": "FAILED",
+                "evidenceClaim": "FALSE_POSITIVE",
+            },
+            "resultingState": "FAILED",
+            "reasons": [
+                f"No-op or non-enforcing command rejected for Linux kernel advisory {cve_upper}."
             ],
             "failClosedViolations": fail_closed_violations,
             "sysctlDivergenceKeys": sysctl_divergence_keys,

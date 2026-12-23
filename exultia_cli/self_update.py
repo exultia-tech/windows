@@ -58,32 +58,49 @@ MIN_BINARY_SIZE_BYTES: int = 1024  # Allows small synthetic binaries in unit tes
 
 
 def parse_semver(version_str: str) -> Tuple[int, int, int, str]:
-    """Parse 'X.Y.Z' (with optional leading 'v' or pre-release suffix) into a comparable tuple."""
+    """Parse 'X.Y.Z' (ignoring '+build' metadata, keeping '-prerelease') into a comparable tuple."""
     raw = str(version_str or "").strip()
     if raw.lower().startswith("v"):
         raw = raw[1:]
-    m = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:[-+]([0-9A-Za-z._-]+))?$", raw)
+    # Strip SemVer +build metadata per SemVer 2.0 section 10 (build metadata does not affect precedence)
+    raw = raw.split("+", 1)[0]
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z._-]+))?$", raw)
     if not m:
         raise ValueError(f"Invalid semantic version string: {version_str!r}")
     return (int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4) or "")
 
 
+def _compare_prerelease(pre_a: str, pre_b: str) -> int:
+    if pre_a == pre_b:
+        return 0
+    if not pre_a:
+        return 1
+    if not pre_b:
+        return -1
+    parts_a = pre_a.split(".")
+    parts_b = pre_b.split(".")
+    for ia, ib in zip(parts_a, parts_b):
+        if ia == ib:
+            continue
+        na = ia.isdigit()
+        nb = ib.isdigit()
+        if na and nb:
+            return -1 if int(ia) < int(ib) else 1
+        if na != nb:
+            return -1 if na else 1
+        return -1 if ia < ib else 1
+    return -1 if len(parts_a) < len(parts_b) else 1
+
+
 def compare_versions(a: str, b: str) -> int:
-    """Compare two semver strings. Returns -1 if a < b, 0 if equal, 1 if a > b."""
+    """Compare two semver strings per SemVer 2.0. Returns -1 if a < b, 0 if equal, 1 if a > b."""
     ma, mia, pa, pre_a = parse_semver(a)
     mb, mib, pb, pre_b = parse_semver(b)
     core_a = (ma, mia, pa)
     core_b = (mb, mib, pb)
     if core_a != core_b:
         return -1 if core_a < core_b else 1
-    # Release (no pre-release suffix) sorts higher than pre-release of same core version
-    if pre_a == pre_b:
-        return 0
-    if not pre_a and pre_b:
-        return 1
-    if pre_a and not pre_b:
-        return -1
-    return -1 if pre_a < pre_b else 1
+    return _compare_prerelease(pre_a, pre_b)
 
 
 def detect_platform_key() -> str:
@@ -720,7 +737,7 @@ class SelfUpdater:
                 return {
                     "version": str(entry["version"]).strip(),
                     "min_version": None,
-                    "channel": "stable",
+                    "channel": str(entry.get("channel") or "stable").strip().lower(),
                     "released_at": manifest.get("generatedAt"),
                     "binary_path": entry.get("path"),
                     "binary_sha256": str(entry.get("binarySha256") or entry.get("sha256") or "").lower(),
@@ -738,7 +755,7 @@ class SelfUpdater:
                 return {
                     "version": str(entry["version"]).strip(),
                     "min_version": None,
-                    "channel": "stable",
+                    "channel": str(entry.get("channel") or "stable").strip().lower(),
                     "released_at": manifest.get("generatedAt"),
                     "binary_path": raw_entry.get("path") if isinstance(raw_entry, dict) else None,
                     "binary_sha256": str(
@@ -798,6 +815,23 @@ class SelfUpdater:
             }
 
         remote_ver = desc["version"]
+        rel_channel = str(desc.get("channel") or (manifest.get("clientRelease") or {}).get("channel") or "").strip().lower()
+        wanted_channel = str(self.channel or "stable").strip().lower()
+        if rel_channel and wanted_channel and rel_channel != wanted_channel:
+            state["last_checked_at"] = _utc_now_iso()
+            state["last_checked_epoch"] = now_epoch
+            state["last_result"] = f"channel_mismatch:{rel_channel}!={wanted_channel}"
+            self.save_state(state)
+            return {
+                "status": "up_to_date",
+                "update_available": False,
+                "current_version": self.current_version,
+                "remote_version": remote_ver,
+                "channel": rel_channel,
+                "platform": platform_key,
+                "mirror": mirror_base,
+                "reason": f"channel_mismatch:{rel_channel}!={wanted_channel}",
+            }
         cmp_res = compare_versions(remote_ver, self.current_version)
         blocked = self.load_blocked_versions()
         is_blocked = (remote_ver in blocked) and not force
@@ -1188,10 +1222,16 @@ class SelfUpdater:
                     "error": f"Insufficient permissions to update binary in {stage_parent} (run as root/Administrator).",
                 }
 
-        tmp_dl = stage_parent / f".exultia.dl.{os.getpid()}.tmp"
-        staged_bin = stage_parent / (
-            f".exultia.new.{os.getpid()}.exe" if platform_key.startswith("windows") else f".exultia.new.{os.getpid()}"
+        _dl_fd, _dl_path = tempfile.mkstemp(prefix=".exultia.dl.", suffix=".tmp", dir=str(stage_parent))
+        os.close(_dl_fd)
+        tmp_dl = Path(_dl_path)
+        _sb_fd, _sb_path = tempfile.mkstemp(
+            prefix=".exultia.new.",
+            suffix=".exe" if platform_key.startswith("windows") else "",
+            dir=str(stage_parent),
         )
+        os.close(_sb_fd)
+        staged_bin = Path(_sb_path)
 
         try:
             # 1. Download artifact (with cache-busting sha prefix)
@@ -1269,10 +1309,12 @@ class SelfUpdater:
                 if (self._has_explicit_pubkey_override and self.pubkey_hex != ProvenanceVerifier.DEFAULT_ED25519_PUBKEY_HEX)
                 else None
             )
+            exp_art_name = Path(str(desc.get("binary_path") or download_rel)).name
             dsse_ok, dsse_detail = ProvenanceVerifier.verify_dsse_attestation(
                 att_doc,
                 artifact_path=str(staged_bin),
                 pubkey_hex=explicit_dsse_pk,
+                expected_artifact_name=exp_art_name or None,
             )
             if not dsse_ok:
                 raise ValueError(f"DSSE Ed25519 provenance verification FAILED: {dsse_detail.get('error')}")

@@ -218,13 +218,23 @@ def _write_sshd_directives(
     prev_main = main_path.read_text(encoding="utf-8", errors="replace") if main_path.exists() and not main_path.is_symlink() else None
     prev_dropin = dropin_path.read_text(encoding="utf-8", errors="replace") if dropin_path.exists() and not dropin_path.is_symlink() else None
 
-    if prev_main is not None and not re.search(r"(?m)^\s*Include\s+[^\n#]*sshd_config\.d", prev_main):
-        atomic_write_text(
-            main_path,
-            "Include /etc/ssh/sshd_config.d/*.conf\n" + prev_main.lstrip("\r\n"),
-            default_mode=0o644,
-        )
-        modified.append(adapter.sshd_main_path)
+    if prev_main is not None:
+        m_inc = re.search(r"(?m)^\s*Include\s+[^\n#]*sshd_config\.d", prev_main)
+        first_dir = None
+        for _ln in prev_main.splitlines():
+            _s = _ln.strip()
+            if not _s or _s.startswith("#"):
+                continue
+            first_dir = _s
+            break
+        needs_prepend = (m_inc is None) or (first_dir is not None and not first_dir.lower().startswith("include "))
+        if needs_prepend:
+            atomic_write_text(
+                main_path,
+                "Include /etc/ssh/sshd_config.d/*.conf\n" + prev_main.lstrip("\r\n"),
+                default_mode=0o644,
+            )
+            modified.append(adapter.sshd_main_path)
 
     lines: List[str] = []
     if prev_dropin is not None:
@@ -315,7 +325,7 @@ def _fix_stat_owner_and_mode(adapter: PlatformAdapter, abs_path: str, target_mod
     return (True, f"Restored mode {oct(target_mode)} on {abs_path}")
 
 
-def _collect_in_scope_files(adapter: PlatformAdapter, paths: List[str], limit: int = 500) -> List[Path]:
+def _collect_in_scope_files(adapter: PlatformAdapter, paths: List[str], limit: int = 25000) -> List[Path]:
     found: List[Path] = []
     for raw in paths:
         try:
@@ -761,8 +771,13 @@ def _chk_std_010(adapter: PlatformAdapter, policy: DriftPolicyInputs) -> Tuple[C
     txt = adapter.read_text_safe(conf)
     if not txt:
         return (ControlState.DRIFT, "MISSING_LOG_FORWARD_CONF", f"encrypted forwarding to {dest}:{port}", {"conf": conf})
-    has_tls = ("StreamDriver" in txt or "omfwd" in txt or proto == "tls")
-    if str(dest) not in txt or str(port) not in txt or not has_tls:
+    active_lines = [ln.split("#", 1)[0].strip() for ln in txt.splitlines() if ln.split("#", 1)[0].strip()]
+    active_txt = "\n".join(active_lines)
+    has_tls = bool(
+        re.search(r"(?i)(?:ActionSendStreamDriver|StreamDriver)\s*=?\s*\"?(?:gtls|ossl)\"?", active_txt)
+        and re.search(r"(?i)(?:ActionSendStreamDriverMode|StreamDriverMode)\s*=?\s*\"?1\"?", active_txt)
+    )
+    if str(dest) not in active_txt or str(port) not in active_txt or not has_tls:
         return (ControlState.DRIFT, f"Misconfigured forwarding in {conf}", f"TLS forwarding to {dest}:{port}", {"conf": conf})
     return (ControlState.COMPLIANT, f"TLS forwarding to {dest}:{port}", f"TLS forwarding to {dest}:{port}", {"conf": conf})
 
@@ -1832,8 +1847,16 @@ def _rem_std_043(adapter: PlatformAdapter, _policy: DriftPolicyInputs, dry_run: 
     else:
         targets.extend([("/etc/shadow", 0o640), ("/etc/gshadow", 0o640)])
     for ap, mode in targets:
-        if adapter.resolve_path(ap).exists():
-            ok, _ = _fix_stat_owner_and_mode(adapter, ap, mode, False)
+        rp = adapter.resolve_path(ap)
+        if rp.exists():
+            eff_mode = mode
+            if ap in ("/etc/shadow", "/etc/gshadow"):
+                try:
+                    cur_mode = rp.stat().st_mode & 0o777
+                    eff_mode = cur_mode & mode
+                except OSError:
+                    pass
+            ok, _ = _fix_stat_owner_and_mode(adapter, ap, eff_mode, False)
             if ok:
                 mods.append(ap)
     return (True, f"Restored account database permissions on {mods}", mods)
@@ -2076,6 +2099,25 @@ def _rem_std_052(adapter: PlatformAdapter, _policy: DriftPolicyInputs, dry_run: 
 
 
 def _chk_std_053(adapter: PlatformAdapter, _policy: DriftPolicyInputs) -> Tuple[ControlState, str, str, Dict[str, Any]]:
+    if adapter.is_live_posix:
+        mres = adapter.run_cmd(["findmnt", "-n", "-o", "OPTIONS", "/tmp"], timeout=5)
+        if mres and mres[0] == 0 and mres[1].strip():
+            live_opts = set(mres[1].strip().split(","))
+            missing_live = {"nodev", "nosuid", "noexec"} - live_opts
+            if missing_live:
+                return (ControlState.DRIFT, f"live /tmp opts={mres[1].strip()} missing={sorted(missing_live)}", "nodev,nosuid,noexec", {})
+            return (ControlState.COMPLIANT, f"live /tmp opts={mres[1].strip()}", "nodev,nosuid,noexec", {})
+        pm = adapter.read_text_safe("/proc/mounts")
+        if pm:
+            for mline in pm.splitlines():
+                mparts = mline.split()
+                if len(mparts) >= 4 and mparts[1] == "/tmp":
+                    live_opts = set(mparts[3].split(","))
+                    missing_live = {"nodev", "nosuid", "noexec"} - live_opts
+                    if missing_live:
+                        return (ControlState.DRIFT, f"live /tmp opts={mparts[3]} missing={sorted(missing_live)}", "nodev,nosuid,noexec", {})
+                    return (ControlState.COMPLIANT, f"live /tmp opts={mparts[3]}", "nodev,nosuid,noexec", {})
+            return (ControlState.DRIFT, "TMP_NOT_SEPARATELY_MOUNTED_LIVE", "/tmp separate mount with nodev,nosuid,noexec", {})
     fstab = adapter.read_text_safe("/etc/fstab")
     if fstab is None:
         return (ControlState.UNKNOWN, "FSTAB_UNAVAILABLE", "/tmp separate mount with nodev,nosuid,noexec", {})
@@ -2112,7 +2154,10 @@ def _rem_std_053(adapter: PlatformAdapter, _policy: DriftPolicyInputs, dry_run: 
         lines.append("tmpfs\t/tmp\ttmpfs\tdefaults,rw,nosuid,nodev,noexec,relatime\t0\t0")
     atomic_write_text(adapter.resolve_path("/etc/fstab"), "\n".join(lines) + "\n", default_mode=0o644)
     if adapter.is_live_posix:
-        adapter.run_cmd(["mount", "-o", "remount,nodev,nosuid,noexec", "/tmp"], timeout=10)
+        m_rc = adapter.run_cmd(["mount", "-o", "remount,nodev,nosuid,noexec", "/tmp"], timeout=10)
+        if not m_rc or m_rc[0] != 0:
+            err_msg = (m_rc[2] if m_rc else "mount unavailable")[:160]
+            return (False, f"Updated /etc/fstab but live remount of /tmp failed: {err_msg}", ["/etc/fstab"])
     return (True, "Enforced /tmp mount options nodev,nosuid,noexec in /etc/fstab", ["/etc/fstab"])
 
 
@@ -2159,8 +2204,9 @@ def _chk_std_055(adapter: PlatformAdapter, policy: DriftPolicyInputs) -> Tuple[C
         caps = list(json.loads(sim).get("capabilities", []))
     elif adapter.is_live_posix:
         res = adapter.run_cmd(["getcap", "-r", "/usr/bin"], timeout=5)
-        if res is not None:
-            caps = [l.strip() for l in res[1].splitlines() if l.strip()]
+        if res is None or res[0] != 0:
+            return (ControlState.UNKNOWN, "GETCAP_UNAVAILABLE", "file capability audit", {})
+        caps = [l.strip() for l in res[1].splitlines() if l.strip()]
     else:
         return (ControlState.UNKNOWN, "GETCAP_UNAVAILABLE", "file capability audit", {})
     if caps and not allow:
@@ -2206,6 +2252,33 @@ def _chk_std_057(adapter: PlatformAdapter, policy: DriftPolicyInputs) -> Tuple[C
     np = policy.network_policy or {}
     if not np.get("default_inbound_deny", True):
         return (ControlState.COMPLIANT, "default deny waived by policy", "waived", {})
+    if adapter.is_live_posix:
+        ufw = adapter.run_cmd(["ufw", "status", "verbose"], timeout=5)
+        if ufw and ufw[0] == 0 and "status: active" in ufw[1].lower():
+            if "deny (incoming)" in ufw[1].lower() or "reject (incoming)" in ufw[1].lower():
+                return (ControlState.COMPLIANT, "ufw default inbound deny active", "default inbound deny", {})
+            return (ControlState.DRIFT, "UFW_PERMISSIVE_INCOMING", "default inbound deny/drop", {})
+        nft = adapter.run_cmd(["nft", "list", "ruleset"], timeout=5)
+        if nft and nft[0] == 0 and nft[1].strip():
+            low_n = nft[1].lower()
+            if "hook input" in low_n and "policy drop" in low_n:
+                return (ControlState.COMPLIANT, "nftables input policy drop active", "default inbound deny", {})
+            if "hook input" in low_n:
+                return (ControlState.DRIFT, "NFT_PERMISSIVE_INPUT_POLICY", "default inbound deny/drop", {})
+        ipt = adapter.run_cmd(["iptables", "-S", "INPUT"], timeout=5)
+        if ipt and ipt[0] == 0 and ipt[1].strip():
+            if "-P INPUT DROP" in ipt[1] or "-P INPUT REJECT" in ipt[1]:
+                return (ControlState.COMPLIANT, "iptables INPUT policy DROP/REJECT", "default inbound deny", {})
+            return (ControlState.DRIFT, "IPTABLES_PERMISSIVE_INPUT_POLICY", "default inbound deny/drop", {})
+        fwd = adapter.run_cmd(["firewall-cmd", "--get-default-zone"], timeout=5)
+        if fwd and fwd[0] == 0 and fwd[1].strip():
+            zone = fwd[1].strip()
+            zinfo = adapter.run_cmd(["firewall-cmd", f"--zone={zone}", "--query-target"], timeout=5)
+            tgt = (zinfo[1].strip().upper() if zinfo and zinfo[0] == 0 else "")
+            if tgt in ("DROP", "%%REJECT%%", "REJECT"):
+                return (ControlState.COMPLIANT, f"firewalld zone {zone} target={tgt}", "default inbound deny", {})
+            return (ControlState.DRIFT, f"FIREWALLD_PERMISSIVE_ZONE:{zone}:{tgt or 'default'}", "default inbound deny/drop", {})
+        return (ControlState.UNKNOWN, "NO_LIVE_FIREWALL_BACKEND_DETECTED", "default inbound deny/drop policy", {})
     txt = adapter.read_text_safe("/etc/exultia/firewall-policy.conf") or adapter.read_text_safe("/etc/nftables.conf") or adapter.read_text_safe("/etc/pf.conf")
     if txt is None:
         return (ControlState.DRIFT, "FIREWALL_POLICY_ABSENT", "default inbound deny/drop policy", {})
@@ -2218,6 +2291,8 @@ def _chk_std_057(adapter: PlatformAdapter, policy: DriftPolicyInputs) -> Tuple[C
 def _rem_std_057(adapter: PlatformAdapter, policy: DriftPolicyInputs, dry_run: bool) -> Tuple[bool, str, List[str]]:
     if dry_run:
         return (True, "[DRY-RUN] Apply default inbound deny firewall policy", [])
+    if adapter.is_live_posix:
+        return (False, "Cannot safely enforce live default-deny firewall policy without verified backend ruleset & management allowlist", [])
     allowed_svcs = (policy.network_policy or {}).get("approved_services") or ["ssh"]
     p = "/etc/exultia/firewall-policy.conf"
     content = (
@@ -2530,15 +2605,67 @@ def _chk_std_066(adapter: PlatformAdapter, policy: DriftPolicyInputs) -> Tuple[C
     if sim is not None:
         listeners = list(json.loads(sim).get("listeners", []))
     elif adapter.is_live_posix:
+        telemetry_ok = False
+        seen_listeners: set[Tuple[int, str]] = set()
         res = adapter.run_cmd(["ss", "-tulnH"], timeout=5)
         if res and res[0] == 0:
+            telemetry_ok = True
             for l in res[1].splitlines():
                 parts = l.split()
                 if len(parts) >= 5:
                     addr = parts[4]
                     port_str = addr.rsplit(":", 1)[-1]
                     if port_str.isdigit():
-                        listeners.append({"port": int(port_str), "addr": addr})
+                        key = (int(port_str), addr)
+                        if key not in seen_listeners:
+                            seen_listeners.add(key)
+                            listeners.append({"port": key[0], "addr": addr})
+        else:
+            for proto_file, is_tcp in (
+                ("/proc/net/tcp", True),
+                ("/proc/net/tcp6", True),
+                ("/proc/net/udp", False),
+                ("/proc/net/udp6", False),
+            ):
+                ptxt = adapter.read_text_safe(proto_file)
+                if ptxt is None:
+                    continue
+                telemetry_ok = True
+                for ln in ptxt.splitlines()[1:]:
+                    parts = ln.split()
+                    if len(parts) < 4:
+                        continue
+                    local_addr, rem_addr, st_hex = parts[1], parts[2], parts[3].upper()
+                    if ":" not in local_addr or ":" not in rem_addr:
+                        continue
+                    try:
+                        l_port = int(local_addr.rsplit(":", 1)[1], 16)
+                        r_port = int(rem_addr.rsplit(":", 1)[1], 16)
+                    except ValueError:
+                        continue
+                    if l_port <= 0:
+                        continue
+                    if (is_tcp and st_hex == "0A") or (not is_tcp and r_port == 0):
+                        key = (l_port, f"{proto_file.rsplit('/', 1)[-1]}:{l_port}")
+                        if key not in seen_listeners:
+                            seen_listeners.add(key)
+                            listeners.append({"port": l_port, "addr": key[1]})
+            if not telemetry_ok:
+                ns = adapter.run_cmd(["netstat", "-tuln"], timeout=5)
+                if ns and ns[0] == 0:
+                    telemetry_ok = True
+                    for l in ns[1].splitlines():
+                        parts = l.split()
+                        if len(parts) >= 4 and parts[0].lower().startswith(("tcp", "udp")):
+                            addr = parts[3]
+                            port_str = addr.rsplit(":", 1)[-1]
+                            if port_str.isdigit():
+                                key = (int(port_str), addr)
+                                if key not in seen_listeners:
+                                    seen_listeners.add(key)
+                                    listeners.append({"port": key[0], "addr": addr})
+        if not telemetry_ok:
+            return (ControlState.UNKNOWN, "LISTENER_TELEMETRY_UNAVAILABLE", "approved_listeners audit", {})
     else:
         return (ControlState.UNKNOWN, "LISTENER_TELEMETRY_UNAVAILABLE", "approved_listeners audit", {})
     if listeners and not approved:
@@ -2838,7 +2965,7 @@ def _chk_std_075(adapter: PlatformAdapter, policy: DriftPolicyInputs) -> Tuple[C
     ossl = adapter.read_text_safe("/etc/ssl/openssl.cnf")
     if cp_file is not None:
         pol = cp_file.strip().upper()
-        if pol in ("LEGACY", "DEFAULT:SHA1") or "SHA1" in pol:
+        if pol in ("LEGACY", "DEFAULT:SHA1") or ("SHA1" in pol and "NO-SHA1" not in pol):
             return (ControlState.DRIFT, f"crypto-policy={pol}", "FUTURE or FIPS or DEFAULT without SHA1", {})
         return (ControlState.COMPLIANT, f"crypto-policy={pol}", "modern crypto policy", {})
     if ossl is not None:
@@ -2928,6 +3055,8 @@ def _chk_std_077(adapter: PlatformAdapter, policy: DriftPolicyInputs) -> Tuple[C
             res = adapter.run_cmd(["openssl", "x509", "-in", str(adapter.resolve_path(cpath)), "-noout", "-checkend", str(window_days * 86400)], timeout=5)
             if not res or res[0] != 0:
                 expiring.append(f"{cpath}:within_renewal_window")
+        else:
+            return (ControlState.UNKNOWN, f"CERT_EXPIRY_UNASSESSABLE:{cpath}", f"valid > {window_days} days", {})
     if expiring:
         return (ControlState.DRIFT, f"{expiring}", f"valid > {window_days} days", {"expiring": expiring})
     return (ControlState.COMPLIANT, f"{len(certs)} certificate(s) valid beyond {window_days}d window", "valid", {})
@@ -3275,38 +3404,62 @@ def remediate_control(
 
     backup = adapter.capture_backup(watch_paths)
     snap_id: Optional[str] = None
-    if snapshot_engine and watch_paths:
+    if snapshot_engine and watch_paths and hasattr(snapshot_engine, "get_snapshots") and hasattr(snapshot_engine, "save_snapshots"):
+        from .models import SnapshotRecord
+        snaps = snapshot_engine.get_snapshots()
+        new_snaps_added = False
         for wp in watch_paths:
             rp = adapter.resolve_path(wp)
-            if rp.exists() and rp.is_file() and not rp.is_symlink():
-                try:
+            try:
+                if rp.exists() and rp.is_file() and not rp.is_symlink():
                     snap_res = snapshot_engine.create_file_snapshot(str(rp), spec.control_id)
                     if snap_res:
                         backup_path, sha_pre = snap_res
-                        snap_id = f"DRIFT-{spec.control_id}-{int(time.time() * 1000)}"
-                        if hasattr(snapshot_engine, "get_snapshots") and hasattr(snapshot_engine, "save_snapshots"):
-                            from .models import SnapshotRecord
-                            snaps = snapshot_engine.get_snapshots()
-                            snaps.append(
-                                SnapshotRecord(
-                                    snapshot_id=snap_id,
-                                    cve_id=f"DRIFT-{spec.control_id}",
-                                    target_path=str(rp),
-                                    backup_path=str(backup_path),
-                                    sha256_pre=str(sha_pre),
-                                    sha256_post=None,
-                                    rollback_command="true",
-                                    verification_command="true",
-                                    created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                                    status="active",
-                                    evidence_state="MITIGATED",
-                                    rollback_class="config_file",
-                                )
+                        cur_sid = f"DRIFT-{spec.control_id}-{int(time.time() * 1000)}-{len(snaps)}"
+                        if snap_id is None:
+                            snap_id = cur_sid
+                        snaps.append(
+                            SnapshotRecord(
+                                snapshot_id=cur_sid,
+                                cve_id=f"DRIFT-{spec.control_id}",
+                                target_path=str(rp),
+                                backup_path=str(backup_path),
+                                sha256_pre=str(sha_pre),
+                                sha256_post=None,
+                                rollback_command="true",
+                                verification_command="true",
+                                created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                status="active",
+                                evidence_state="MITIGATED",
+                                rollback_class="config_file",
                             )
-                            snapshot_engine.save_snapshots(snaps)
-                        break
-                except Exception:
-                    pass
+                        )
+                        new_snaps_added = True
+                elif not rp.exists() and not rp.is_symlink():
+                    cur_sid = f"DRIFT-{spec.control_id}-{int(time.time() * 1000)}-{len(snaps)}"
+                    if snap_id is None:
+                        snap_id = cur_sid
+                    snaps.append(
+                        SnapshotRecord(
+                            snapshot_id=cur_sid,
+                            cve_id=f"DRIFT-{spec.control_id}",
+                            target_path=str(rp),
+                            backup_path="",
+                            sha256_pre="EMPTY_OR_NON_EXISTENT",
+                            sha256_post=None,
+                            rollback_command="true",
+                            verification_command="true",
+                            created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                            status="active",
+                            evidence_state="MITIGATED",
+                            rollback_class="config_file",
+                        )
+                    )
+                    new_snaps_added = True
+            except Exception:
+                pass
+        if new_snaps_added:
+            snapshot_engine.save_snapshots(snaps)
 
     pre_active_svc = (
         adapter.is_service_active(spec.protected_services)

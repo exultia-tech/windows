@@ -368,12 +368,12 @@ class KineticDaemon:
             signals["cpu_load"] = (
                 ProbeSignal.clean("CPU load ratio within safety ceiling", load_val)
                 if load_val is not None
-                else ProbeSignal.clean("CPU load readiness verified", 0.0)
+                else ProbeSignal.unassessable("CPU load metric unavailable")
             )
             signals["avail_memory"] = (
                 ProbeSignal.clean("Available RAM above safety floor", mem_val)
                 if mem_val is not None
-                else ProbeSignal.clean("Available RAM readiness verified", 100.0)
+                else ProbeSignal.unassessable("Available RAM metric unavailable")
             )
 
         is_live_posix = (
@@ -554,7 +554,7 @@ class KineticDaemon:
             platform.system() == "Windows"
             and not self.custom_root
             and os.environ.get("KINETIC_TEST_MODE") != "1"
-            and str(self.compliance_mode or "").strip().lower() not in ("industry_standard", "canonical", "canonical_78")
+            and str(self.compliance_mode or "").strip().lower() not in ("std78", "industry_standard", "canonical", "canonical_78")
         ):
             print("[Kinetic Daemon] Skipping POSIX-only (/etc/ssh, /etc/security) drift baseline on Windows Server.")
             return []
@@ -777,10 +777,19 @@ class KineticDaemon:
             except Exception:
                 pass
             backup_path = _Path("/var/log/exultia/daemon.log.1")
-            tmp_backup = _Path("/var/log/exultia/.daemon.log.1.tmp")
-            _shutil.copyfile(log_path, tmp_backup)
-            os.replace(tmp_backup, backup_path)
-            os.truncate(log_path, 0)
+            st = log_path.stat()
+            os.replace(log_path, backup_path)
+            new_fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+            try:
+                for fd in (1, 2):
+                    try:
+                        fst = os.fstat(fd)
+                        if fst.st_ino == st.st_ino and fst.st_dev == st.st_dev:
+                            os.dup2(new_fd, fd)
+                    except OSError:
+                        pass
+            finally:
+                os.close(new_fd)
             print(f"[Kinetic Daemon] Rotated daemon.log (> {max_bytes // (1024 * 1024)} MB) -> {backup_path}")
         except Exception:
             pass
@@ -1044,6 +1053,7 @@ class KineticDaemon:
                                         if persistent_units:
                                             canary_baseline.setdefault("failed_units", set()).update(persistent_units)
             except Exception as e:
+                _fatal_cycle_error = True
                 sys.stderr.write(f"[Kinetic Daemon Warning] Feed sync warning: {e}\n")
 
             # 3. Execute OS Patch Management (Staging + Vendor Native + Non-Reboot + Deferred Disruptive / FullAuto)
@@ -1060,6 +1070,7 @@ class KineticDaemon:
                 klp_verified_active = int(klp_res.get("livepatch_verified_count", 0))
                 klp_guards_active = int(klp_res.get("runtime_mitigated_count", 0))
             except Exception as e:
+                _fatal_cycle_error = True
                 sys.stderr.write(f"[Kinetic Daemon Warning] OS patch management warning: {e}\n")
         finally:
             self.engine._defer_cbom_sync = False
@@ -1067,6 +1078,19 @@ class KineticDaemon:
             if not self.dry_run:
                 try:
                     self.engine.generate_activity_cbom()
+                except Exception:
+                    pass
+            try:
+                del fetched_patches
+            except Exception:
+                pass
+            import gc as _gc
+            _gc.collect()
+            if platform.system() == "Linux":
+                try:
+                    import ctypes as _ctypes
+                    _libc = _ctypes.CDLL("libc.so.6")
+                    _libc.malloc_trim(0)
                 except Exception:
                     pass
 
@@ -1087,10 +1111,11 @@ class KineticDaemon:
             f"[Kinetic Daemon] Cycle complete. Applied {applied_count} hotfixes{klp_str} | "
             f"Applied {os_patch_applied} OS patches | Reconciled {drift_reverted_count} drifted controls."
         )
-        if not self.dry_run:
+        if not self.dry_run and not locals().get("_fatal_cycle_error", False):
             try:
                 confirmed = self._self_updater.confirm_healthy_boot()
                 if confirmed:
+                    os.environ.pop("EXULTIA_SELF_UPDATE_REEXEC", None)
                     print(
                         f"[Kinetic Daemon] Confirmed healthy boot of Exultia v{confirmed.get('to_version')} "
                         f"(upgraded from v{confirmed.get('from_version')})."
@@ -1117,7 +1142,7 @@ class KineticDaemon:
         non_loopback_webhook = bool(
             self.webhook_listen and not KineticWebhookListener._is_loopback_host(self.webhook_host)
         )
-        high_freq_fleet_poll = int(self.interval or 14400) < 3600
+        high_freq_fleet_poll = int(14400 if self.interval is None else self.interval) < 3600
         multi_ring_fleet = int(self.ring or 0) > 0 or bool(self.fullauto)
 
         needs_commercial_key = bool(
@@ -1158,6 +1183,8 @@ class KineticDaemon:
         Runs continuous background daemon loop (and optional HTTP webhook listener).
         """
         lic_meta = self.validate_continuous_fleet_entitlement()
+        if self.interval is None or int(self.interval) < 60:
+            self.interval = 60
         self.running = True
         self.setup_signal_handlers()
 

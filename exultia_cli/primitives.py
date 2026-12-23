@@ -2301,10 +2301,21 @@ def _exec_kernel_verify_running_version(params: dict[str, Any] | None = None) ->
     p_dict = params if isinstance(params, dict) else {}
     min_version, min_ver_pkgs = _resolve_min_version_for_host(p_dict, family, codename)
     if min_ver_pkgs and running:
-        flavor_tags = ("azure", "aws", "gcp", "gke", "oem", "raspi", "oracle", "kvm", "lowlatency", "generic")
+        flavor_tags = (
+            "azure", "aws", "gcp", "gke", "oem", "raspi", "oracle", "kvm",
+            "lowlatency", "generic", "xilinx", "nvidia", "intel", "iotg",
+            "ibm", "bluefield", "starfive", "tegra", "mtk", "qcom",
+            "realtime", "hwe", "virtual", "cloud", "fips",
+        )
         pkg_flavors = {tag for pkg in min_ver_pkgs for tag in flavor_tags if f"-{tag}" in pkg.lower()}
         if pkg_flavors and not any(f"-{tag}" in running.lower() for tag in pkg_flavors):
-            min_version = ""
+            return PrimitiveExecutionResult(
+                ok=True,
+                primitive_type="kernel.verify_running_version",
+                summary=f"NOT_APPLICABLE: advisory targets kernel flavors {sorted(pkg_flavors)}, host running {running}",
+                verified=True,
+                state_hint="NOT_APPLICABLE",
+            )
     if min_version and not VERSION_RE.match(min_version):
         return PrimitiveExecutionResult(
             ok=False,
@@ -2379,10 +2390,30 @@ def _exec_kernel_verify_running_version(params: dict[str, Any] | None = None) ->
             min_version_verified=False,
         )
     if min_version:
-        running_pkg_ver = _get_pkg_installed_version(family, f"linux-image-{running}") if family in ("ubuntu", "debian") else ""
-        meets_min = _pkg_version_ge(family, running, min_version) or (
-            bool(running_pkg_ver) and _pkg_version_ge(family, running_pkg_ver, min_version)
-        )
+        if family in ("ubuntu", "debian"):
+            running_pkg_ver = _get_pkg_installed_version(family, f"linux-image-{running}")
+            if running_pkg_ver:
+                meets_min = _pkg_version_ge(family, running_pkg_ver, min_version)
+            else:
+                # Strip distro kernel flavor suffix (e.g. '6.8.0-1-generic' -> '6.8.0-1')
+                # so dpkg --compare-versions never treats '-generic' as Debian revision over '-1'.
+                stripped_running = re.sub(
+                    r"-(?:generic|lowlatency|aws|azure|gcp|gke|oem|raspi|oracle|kvm|cloud|amd64|arm64|virtual|hwe|fips|realtime|xilinx|nvidia|intel|iotg|ibm|bluefield|starfive|tegra|mtk|qcom).*$",
+                    "",
+                    running,
+                    flags=re.IGNORECASE,
+                )
+                # Also guard 4-part kernel release (6.8.0-45) against 5-part upload rev (6.8.0-45.46)
+                if re.fullmatch(r"\d+\.\d+\.\d+-\d+", stripped_running) and re.fullmatch(r"\d+\.\d+\.\d+-\d+\.\d+.*", min_version):
+                    base_min = min_version.split(".", 3)
+                    base_run_parts = [int(x) for x in re.split(r"[.-]", stripped_running)]
+                    base_min_parts = [int(x) for x in re.split(r"[.-]", ".".join(min_version.split(".")[:3]))[:4]]
+                    meets_min = base_run_parts > base_min_parts
+                else:
+                    meets_min = _pkg_version_ge(family, stripped_running, min_version)
+        else:
+            running_pkg_ver = ""
+            meets_min = _pkg_version_ge(family, running, min_version)
         if not meets_min:
             return PrimitiveExecutionResult(
                 ok=False,
@@ -2407,71 +2438,6 @@ def _exec_kernel_verify_running_version(params: dict[str, Any] | None = None) ->
         verified=True,
         state_hint="REMEDIATION_ATTEMPTED",
         min_version_verified=False,
-    )
-
-
-def _exec_shirudo_sync_upatch(params: dict[str, Any], *, dry_run: bool) -> PrimitiveExecutionResult:
-    cve_id = str(params.get("cve_id") or "").strip().upper()
-    try:
-        from .shirudo_bridge import correlate_cve_with_shirudo, query_shirudo_status, sync_shirudo_tree
-        st = query_shirudo_status()
-    except Exception as exc:
-        return PrimitiveExecutionResult(
-            ok=False,
-            primitive_type="shirudo.sync_upatch",
-            summary=f"Shirudo uPatch bridge error: {exc}",
-            verified=False,
-            state_hint="FAILED",
-            error=str(exc),
-        )
-
-    if not st.get("detected"):
-        return PrimitiveExecutionResult(
-            ok=False,
-            primitive_type="shirudo.sync_upatch",
-            summary="UNSUPPORTED: Shirudo runtime is not installed on this host",
-            verified=False,
-            state_hint="UNSUPPORTED",
-            error="SHIRUDO_NOT_INSTALLED",
-        )
-    if st.get("tampered") or not st.get("enforcement_healthy"):
-        return PrimitiveExecutionResult(
-            ok=False,
-            primitive_type="shirudo.sync_upatch",
-            summary=f"Shirudo runtime unhealthy or tampered (status={st.get('status')})",
-            verified=False,
-            state_hint="FAILED",
-            error="SHIRUDO_UNHEALTHY",
-        )
-    if dry_run:
-        return PrimitiveExecutionResult(
-            ok=True,
-            primitive_type="shirudo.sync_upatch",
-            summary=f"[DRY-RUN] Verified healthy Shirudo runtime for {cve_id or 'upatch'}",
-            verified=True,
-            state_hint="REMEDIATION_ATTEMPTED",
-        )
-    corr = correlate_cve_with_shirudo(cve_id, st) if cve_id else None
-    if corr and corr.get("loaded_upatch"):
-        ev_state = str(corr.get("evidence_state") or "MITIGATED")
-        passed = ev_state in ("REMEDIATION_VERIFIED", "MITIGATED")
-        return PrimitiveExecutionResult(
-            ok=passed,
-            primitive_type="shirudo.sync_upatch",
-            summary=f"Verified loaded Shirudo uPatch for {cve_id}: {corr.get('loaded_upatch')}",
-            verified=passed,
-            state_hint=ev_state,
-            error=None if passed else "SHIRUDO_UPATCH_NOT_HEALTHY",
-        )
-    sync_res = sync_shirudo_tree(dry_run=False)
-    sync_ok = bool(sync_res.get("ok"))
-    return PrimitiveExecutionResult(
-        ok=sync_ok,
-        primitive_type="shirudo.sync_upatch",
-        summary=str(sync_res.get("summary") or sync_res.get("error") or ("Shirudo uPatch synced" if sync_ok else "Shirudo uPatch sync failed")),
-        verified=sync_ok,
-        state_hint="MITIGATED" if sync_ok else "FAILED",
-        error=None if sync_ok else str(sync_res.get("error") or "SHIRUDO_SYNC_FAILED"),
     )
 
 
@@ -2544,9 +2510,28 @@ def _split_epoch_version(ver: str) -> tuple[int, tuple[int, ...]]:
     return epoch, _parse_version_tuple(s)
 
 
+def _split_semver_prerelease(ver: str) -> tuple[int, tuple[int, ...], str]:
+    if not isinstance(ver, str):
+        return 0, (), ""
+    s = ver.strip().split("+", 1)[0]
+    epoch = 0
+    m_ep = re.match(r"^([0-9]+):(.+)$", s)
+    if m_ep:
+        epoch = int(m_ep.group(1))
+        s = m_ep.group(2)
+    m = re.match(r"^[vV]?([0-9]+(?:\.[0-9]+)*)(?:-([0-9A-Za-z._-]+))?", s)
+    if not m:
+        return epoch, (), ""
+    try:
+        core = tuple(int(part) for part in m.group(1).split("."))
+    except ValueError:
+        return epoch, (), ""
+    return epoch, core, (m.group(2) or "")
+
+
 def _version_ge(installed: str, minimum: str) -> bool:
-    ins_ep, ins_t = _split_epoch_version(installed)
-    min_ep, min_t = _split_epoch_version(minimum)
+    ins_ep, ins_t, ins_pre = _split_semver_prerelease(installed)
+    min_ep, min_t, min_pre = _split_semver_prerelease(minimum)
     if not ins_t or not min_t:
         return False
     if ins_ep != min_ep:
@@ -2554,7 +2539,24 @@ def _version_ge(installed: str, minimum: str) -> bool:
     max_len = max(len(ins_t), len(min_t))
     ins_pad = ins_t + (0,) * (max_len - len(ins_t))
     min_pad = min_t + (0,) * (max_len - len(min_t))
-    return ins_pad >= min_pad
+    if ins_pad != min_pad:
+        return ins_pad > min_pad
+    if ins_pre == min_pre:
+        return True
+    # Release (no pre-release) is strictly greater than any pre-release of the same core version
+    if not ins_pre and min_pre:
+        return True
+    if ins_pre and not min_pre:
+        return False
+    for ia, ib in zip(ins_pre.split("."), min_pre.split(".")):
+        if ia == ib:
+            continue
+        if ia.isdigit() and ib.isdigit():
+            return int(ia) > int(ib)
+        if ia.isdigit() != ib.isdigit():
+            return not ia.isdigit()
+        return ia > ib
+    return len(ins_pre.split(".")) >= len(min_pre.split("."))
 
 
 def _norm_pypi_name(name: str) -> str:
@@ -2812,6 +2814,15 @@ def _exec_app_package_ensure_version(
         )
 
     min_version = str(params.get("min_version") or "").strip()
+    if min_version and re.fullmatch(r"[0-9a-fA-F]{40}", min_version):
+        return PrimitiveExecutionResult(
+            ok=True,
+            primitive_type="app_package.ensure_version",
+            summary=f"UNSUPPORTED: advisory pins raw git commit SHA ({min_version[:12]}) rather than an installable package version",
+            verified=False,
+            state_hint="UNSUPPORTED",
+            error="GIT_SHA_MIN_VERSION_UNSUPPORTED",
+        )
     if min_version and not VERSION_RE.match(min_version):
         return PrimitiveExecutionResult(
             ok=False,
@@ -2971,13 +2982,14 @@ def _exec_app_package_ensure_version(
             if is_posix_root and (
                 not _is_trusted_root_owned_binary(Path(npm_bin))
                 or not _check_no_symlink_escape(proj_dir_p, Path("/"))
+                or proj_dir_p.stat().st_uid != 0
             ):
                 if rollbacks:
                     rollback_primitives(rollbacks)
                 return PrimitiveExecutionResult(
                     ok=False,
                     primitive_type="app_package.ensure_version",
-                    summary=f"Refusing untrusted npm binary or symlinked project tree as root: {npm_bin}",
+                    summary=f"Refusing untrusted npm binary, symlinked tree, or non-root-owned project dir as root: {proj_dir_p}",
                     state_hint="UNSUPPORTED",
                     error="UNTRUSTED_APP_MANAGER_OR_SYMLINK",
                 )
@@ -3016,13 +3028,14 @@ def _exec_app_package_ensure_version(
             if is_posix_root and (
                 not _is_trusted_root_owned_binary(Path(comp_bin))
                 or not _check_no_symlink_escape(proj_dir_p, Path("/"))
+                or proj_dir_p.stat().st_uid != 0
             ):
                 if rollbacks:
                     rollback_primitives(rollbacks)
                 return PrimitiveExecutionResult(
                     ok=False,
                     primitive_type="app_package.ensure_version",
-                    summary=f"Refusing untrusted composer binary or symlinked project tree as root: {comp_bin}",
+                    summary=f"Refusing untrusted composer binary, symlinked tree, or non-root-owned project dir as root: {proj_dir_p}",
                     state_hint="UNSUPPORTED",
                     error="UNTRUSTED_APP_MANAGER_OR_SYMLINK",
                 )
@@ -3549,17 +3562,22 @@ def rollback_primitives(rollback_records: list[dict[str, Any]]) -> tuple[bool, s
                             if hasattr(os, "geteuid") and os.geteuid() == 0 and not _is_trusted_root_owned_binary(Path(pip_bin)):
                                 errors.append(f"app_package:UNTRUSTED_PIP_BINARY:{pip_bin}")
                                 continue
-                            _run_argv([pip_bin, "install", "--force-reinstall", f"{pkg}=={prev_ver}"], timeout=120)
+                            _rb_p = _run_argv([pip_bin, "install", "--force-reinstall", f"{pkg}=={prev_ver}"], timeout=120)
+                            if _rb_p.returncode != 0:
+                                errors.append(f"app_package:pip_rollback_failed:{pkg}:rc={_rb_p.returncode}")
                     elif eco == "npm":
                         npm_bin = shutil.which("npm")
                         proj_dir = str(rec.get("project_dir") or "")
                         if npm_bin and proj_dir and Path(proj_dir).is_dir():
+                            _pdir = Path(proj_dir)
                             if hasattr(os, "geteuid") and os.geteuid() == 0 and (
-                                not _is_trusted_root_owned_binary(Path(npm_bin)) or Path(proj_dir).is_symlink()
+                                not _is_trusted_root_owned_binary(Path(npm_bin))
+                                or _pdir.is_symlink()
+                                or _pdir.stat().st_uid != 0
                             ):
-                                errors.append(f"app_package:UNTRUSTED_NPM_BINARY:{npm_bin}")
+                                errors.append(f"app_package:UNTRUSTED_NPM_BINARY_OR_DIR:{npm_bin}:{proj_dir}")
                                 continue
-                            subprocess.run(
+                            _rb_p = subprocess.run(
                                 [npm_bin, "install", "--ignore-scripts", "--no-audit", "--no-fund", f"{pkg}@{prev_ver}"],
                                 cwd=proj_dir,
                                 shell=False,
@@ -3568,16 +3586,21 @@ def rollback_primitives(rollback_records: list[dict[str, Any]]) -> tuple[bool, s
                                 timeout=180,
                                 env=clean_host_env(),
                             )
+                            if _rb_p.returncode != 0:
+                                errors.append(f"app_package:npm_rollback_failed:{pkg}:rc={_rb_p.returncode}")
                     elif eco == "composer":
                         comp_bin = shutil.which("composer")
                         proj_dir = str(rec.get("project_dir") or "")
                         if comp_bin and proj_dir and Path(proj_dir).is_dir():
+                            _pdir = Path(proj_dir)
                             if hasattr(os, "geteuid") and os.geteuid() == 0 and (
-                                not _is_trusted_root_owned_binary(Path(comp_bin)) or Path(proj_dir).is_symlink()
+                                not _is_trusted_root_owned_binary(Path(comp_bin))
+                                or _pdir.is_symlink()
+                                or _pdir.stat().st_uid != 0
                             ):
-                                errors.append(f"app_package:UNTRUSTED_COMPOSER_BINARY:{comp_bin}")
+                                errors.append(f"app_package:UNTRUSTED_COMPOSER_BINARY_OR_DIR:{comp_bin}:{proj_dir}")
                                 continue
-                            subprocess.run(
+                            _rb_p = subprocess.run(
                                 [comp_bin, "install", "--no-interaction", "--no-scripts"],
                                 cwd=proj_dir,
                                 shell=False,
@@ -3586,12 +3609,16 @@ def rollback_primitives(rollback_records: list[dict[str, Any]]) -> tuple[bool, s
                                 timeout=180,
                                 env=clean_host_env(),
                             )
+                            if _rb_p.returncode != 0:
+                                errors.append(f"app_package:composer_rollback_failed:{pkg}:rc={_rb_p.returncode}")
                 _invalidate_app_discovery_cache()
             elif kind == "sysctl":
                 key = str(rec["key"])
                 val = str(rec["prev_val"])
                 if SYSCTL_KEY_RE.match(key) and SYSCTL_VAL_RE.match(val) and shutil.which("sysctl"):
-                    _run_argv(["sysctl", "-w", f"{key}={val}"], timeout=10)
+                    _rb_p = _run_argv(["sysctl", "-w", f"{key}={val}"], timeout=10)
+                    if _rb_p.returncode != 0:
+                        errors.append(f"sysctl:rollback_failed:{key}:rc={_rb_p.returncode}")
             elif kind == "nft_rule":
                 nft_bin = shutil.which("nft")
                 tbl = str(rec.get("table", ""))
@@ -3600,7 +3627,9 @@ def rollback_primitives(rollback_records: list[dict[str, Any]]) -> tuple[bool, s
                 handle = str(rec.get("handle") or "").strip()
                 if nft_bin and TABLE_NAME_RE.match(tbl) and TABLE_NAME_RE.match(chn) and fam in ("ip", "ip6", "inet"):
                     if rec.get("added_rule") and handle.isdigit():
-                        _run_argv([nft_bin, "delete", "rule", fam, tbl, chn, "handle", handle], timeout=15)
+                        _rb_p = _run_argv([nft_bin, "delete", "rule", fam, tbl, chn, "handle", handle], timeout=15)
+                        if _rb_p.returncode != 0:
+                            errors.append(f"nft_rule:delete_failed:{fam}/{tbl}/{chn}:{handle}:rc={_rb_p.returncode}")
                     if rec.get("table_created") or tbl.startswith("exultia_"):
                         rem = _run_argv([nft_bin, "-a", "-n", "list", "table", fam, tbl], timeout=10)
                         if rem.returncode == 0:
@@ -3610,31 +3639,43 @@ def rollback_primitives(rollback_records: list[dict[str, Any]]) -> tuple[bool, s
                                 for ln in rem.stdout.splitlines()
                             )
                             if not has_remaining_rules:
-                                _run_argv([nft_bin, "delete", "table", fam, tbl], timeout=15)
+                                _rb_t = _run_argv([nft_bin, "delete", "table", fam, tbl], timeout=15)
+                                if _rb_t.returncode != 0:
+                                    errors.append(f"nft_rule:delete_table_failed:{fam}/{tbl}:rc={_rb_t.returncode}")
             elif kind == "nft_table":
                 nft_bin = shutil.which("nft")
                 tbl = str(rec.get("table", ""))
                 fam = str(rec.get("family", "inet"))
                 if nft_bin and TABLE_NAME_RE.match(tbl) and fam in ("ip", "ip6", "inet"):
                     if _run_argv([nft_bin, "-n", "list", "table", fam, tbl], timeout=10).returncode == 0:
-                        _run_argv([nft_bin, "delete", "table", fam, tbl], timeout=15)
+                        _rb_t = _run_argv([nft_bin, "delete", "table", fam, tbl], timeout=15)
+                        if _rb_t.returncode != 0:
+                            errors.append(f"nft_table:delete_failed:{fam}/{tbl}:rc={_rb_t.returncode}")
             elif kind == "service_state":
                 svc = str(rec.get("service") or "").strip()
                 mgr = str(rec.get("manager") or "systemctl").strip()
                 if svc in ALLOWED_SERVICES:
                     if mgr == "systemctl" and shutil.which("systemctl"):
                         if rec.get("was_enabled"):
-                            _run_argv(["systemctl", "enable", svc], timeout=15)
+                            _rb_e = _run_argv(["systemctl", "enable", svc], timeout=15)
+                            if _rb_e.returncode != 0:
+                                errors.append(f"service_state:enable_failed:{svc}:rc={_rb_e.returncode}")
                         if rec.get("was_active"):
-                            _run_argv(["systemctl", "start", svc], timeout=15)
+                            _rb_s = _run_argv(["systemctl", "start", svc], timeout=15)
+                            if _rb_s.returncode != 0:
+                                errors.append(f"service_state:start_failed:{svc}:rc={_rb_s.returncode}")
                     elif mgr == "rc-service" and shutil.which("rc-service"):
                         if rec.get("was_active"):
-                            _run_argv(["rc-service", svc, "start"], timeout=15)
+                            _rb_s = _run_argv(["rc-service", svc, "start"], timeout=15)
+                            if _rb_s.returncode != 0:
+                                errors.append(f"service_state:rc_start_failed:{svc}:rc={_rb_s.returncode}")
             elif kind in ("iptables_raw", "iptables_filter"):
                 ipt_bin = shutil.which("iptables")
                 del_args = rec.get("del_args")
                 if ipt_bin and isinstance(del_args, list) and del_args:
-                    _run_argv([ipt_bin, *[str(a) for a in del_args]], timeout=15)
+                    _rb_i = _run_argv([ipt_bin, *[str(a) for a in del_args]], timeout=15)
+                    if _rb_i.returncode != 0:
+                        errors.append(f"{kind}:delete_failed:rc={_rb_i.returncode}")
             elif kind == "registry" and platform.system().lower() == "windows":
                 import winreg
                 hive_const = (
@@ -3807,12 +3848,6 @@ def execute_primitives(
                 kernel_state = res.state_hint
             if res.min_version_verified:
                 min_version_verified_any = True
-        elif p_type == "shirudo.sync_upatch":
-            res = _exec_shirudo_sync_upatch(params, dry_run=dry_run)
-            if res.ok and res.state_hint and res.state_hint != "NOT_APPLICABLE":
-                other_state_hint = res.state_hint
-                if res.state_hint == "REMEDIATION_VERIFIED":
-                    min_version_verified_any = True
         else:
             if all_rollbacks:
                 rollback_primitives(all_rollbacks)

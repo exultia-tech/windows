@@ -292,6 +292,7 @@ class HashChainedEventLog:
     def __init__(self, state_dir: Union[str, Path]):
         self.state_dir = Path(state_dir)
         self.log_path = self.state_dir / "remediation_eventlog.jsonl"
+        self.anchor_path = self.state_dir / ".remediation_eventlog.anchor.json"
 
     def _read_tail_state(self) -> Tuple[int, str]:
         if not self.log_path.exists():
@@ -338,6 +339,13 @@ class HashChainedEventLog:
                     prev_seq, prev_digest = self._read_tail_state()
                     seq = prev_seq + 1
 
+                    tpm_extended = False
+                    tpm_pcr: Optional[int] = None
+                    if extend_tpm:
+                        ok_ext, _ = extend_tpm_pcr_sha256(prev_digest, pcr_index=pcr_index)
+                        tpm_extended = ok_ext
+                        tpm_pcr = pcr_index if ok_ext else None
+
                     body = {
                         "seq": seq,
                         "timestamp": timestamp,
@@ -346,24 +354,18 @@ class HashChainedEventLog:
                         "target_id": str(target_id),
                         "status": str(status),
                         "details_sha256": details_sha256,
+                        "tpm_extended": tpm_extended,
+                        "tpm_pcr": tpm_pcr,
                     }
                     payload_sha256 = hashlib.sha256(_canonical_json_bytes(body)).hexdigest()
                     chain_digest = hashlib.sha256(f"{prev_digest}:{payload_sha256}".encode("utf-8")).hexdigest()
-
-                    tpm_extended = False
-                    tpm_pcr: Optional[int] = None
-                    if extend_tpm:
-                        ok_ext, _ = extend_tpm_pcr_sha256(chain_digest, pcr_index=pcr_index)
-                        tpm_extended = ok_ext
-                        tpm_pcr = pcr_index if ok_ext else None
 
                     entry = {
                         **body,
                         "prev_chain_digest": prev_digest,
                         "payload_sha256": payload_sha256,
                         "chain_digest": chain_digest,
-                        "tpm_extended": tpm_extended,
-                        "tpm_pcr": tpm_pcr,
+                        "tpm_fields_hashed": True,
                     }
 
                     line = json.dumps(entry, separators=(",", ":"), ensure_ascii=False) + "\n"
@@ -379,13 +381,45 @@ class HashChainedEventLog:
                             os.chmod(self.log_path, 0o600)
                         except OSError:
                             pass
+                    try:
+                        tmp_anchor = self.anchor_path.with_name(self.anchor_path.name + ".tmp")
+                        tmp_anchor.write_text(
+                            json.dumps({"seq": seq, "chain_digest": chain_digest}, separators=(",", ":")),
+                            encoding="utf-8",
+                        )
+                        if os.name != "nt":
+                            try:
+                                os.chmod(tmp_anchor, 0o600)
+                            except OSError:
+                                pass
+                        os.replace(tmp_anchor, self.anchor_path)
+                    except OSError:
+                        pass
                     return entry
                 finally:
                     if fcntl is not None:
                         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
     def verify_chain(self) -> Dict[str, Any]:
+        anchor_seq = 0
+        anchor_digest = ""
+        if self.anchor_path.is_file():
+            try:
+                anc = json.loads(self.anchor_path.read_text(encoding="utf-8"))
+                if isinstance(anc, dict):
+                    anchor_seq = int(anc.get("seq") or 0)
+                    anchor_digest = str(anc.get("chain_digest") or "")
+            except Exception:
+                pass
         if not self.log_path.exists():
+            if anchor_seq > 0:
+                return {
+                    "intact": False,
+                    "entries": 0,
+                    "chain_head": GENESIS_CHAIN_DIGEST,
+                    "broken_at_seq": 1,
+                    "error": f"Eventlog missing/deleted (anchored at seq {anchor_seq})",
+                }
             return {
                 "intact": True,
                 "entries": 0,
@@ -441,6 +475,9 @@ class HashChainedEventLog:
                         "status": rec.get("status"),
                         "details_sha256": rec.get("details_sha256"),
                     }
+                    if rec.get("tpm_fields_hashed"):
+                        body["tpm_extended"] = rec.get("tpm_extended")
+                        body["tpm_pcr"] = rec.get("tpm_pcr")
                     expected_payload_sha = hashlib.sha256(_canonical_json_bytes(body)).hexdigest()
                     if rec.get("payload_sha256") != expected_payload_sha:
                         return {
@@ -470,6 +507,17 @@ class HashChainedEventLog:
                 "chain_head": prev_digest,
                 "broken_at_seq": expected_seq,
                 "error": str(exc),
+            }
+
+        if anchor_seq > 0 and (
+            entries < anchor_seq or (entries == anchor_seq and anchor_digest and prev_digest != anchor_digest)
+        ):
+            return {
+                "intact": False,
+                "entries": entries,
+                "chain_head": prev_digest,
+                "broken_at_seq": entries + 1,
+                "error": f"Eventlog truncated/rewritten (anchored at seq {anchor_seq}, found {entries})",
             }
 
         return {
@@ -547,15 +595,14 @@ def generate_host_attestation(
     nonce: Optional[str] = None,
     pcr_index: int = DEFAULT_TPM_PCR_INDEX,
     cbom_path: Optional[Union[str, Path]] = None,
-    shirudo_status: Optional[Dict[str, Any]] = None,
     ak_context: Optional[str] = None,
     simulated_tpm_caps: Optional[Dict[str, Any]] = None,
     simulated_pcr_hex: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Generates an Ed25519-signed `exultia.attestation.v1` bundle binding the local
-    hash-chained eventlog head, optional TPM 2.0 PCR 16 / quote, optional CBOM digest,
-    and optional Shirudo enforcement state to a caller-provided freshness nonce.
+    hash-chained eventlog head, optional TPM 2.0 PCR 16 / quote, and optional CBOM
+    digest to a caller-provided freshness nonce.
     """
     sd = Path(state_dir)
     priv_hex, pub_hex = ensure_host_attestation_key(sd)
@@ -582,27 +629,12 @@ def generate_host_attestation(
         except OSError:
             cbom_sha256 = None
 
-    shirudo_summary: Dict[str, Any] = {"detected": False}
-    if shirudo_status and shirudo_status.get("detected"):
-        shirudo_summary = {
-            "detected": True,
-            "status": shirudo_status.get("status"),
-            "lsm_attached": bool(shirudo_status.get("lsm_attached", False)),
-            "enforcement_healthy": bool(shirudo_status.get("enforcement_healthy", False)),
-            "tampered": bool(shirudo_status.get("tampered", False)),
-            "loaded_upatches_count": int(shirudo_status.get("loaded_upatches_count") or 0),
-            "tpm_measured_ok": bool(shirudo_status.get("tpm_measured_ok", False)),
-            "tpm_chain": (shirudo_status.get("tpm") or {}).get("chain"),
-        }
-
-    has_hw_tpm = bool(live_pcr or tpm_quote_doc)
-    shirudo_ok = bool(shirudo_summary.get("enforcement_healthy"))
-    if has_hw_tpm and shirudo_ok:
-        trust_tier = "hardware_tpm_and_shirudo"
-    elif has_hw_tpm:
+    has_hw_tpm = bool(
+        tpm_quote_doc
+        or (live_pcr and str(live_pcr).strip().lower() != ("0" * 64))
+    )
+    if has_hw_tpm:
         trust_tier = "hardware_tpm_pcr"
-    elif shirudo_ok:
-        trust_tier = "shirudo_runtime_and_ed25519"
     else:
         trust_tier = "software_hash_chain_ed25519"
 
@@ -623,7 +655,6 @@ def generate_host_attestation(
             "pcr_sha256": live_pcr,
             "quote": tpm_quote_doc,
         },
-        "shirudo": shirudo_summary,
     }
 
     canonical = _canonical_json_bytes(payload)
@@ -696,5 +727,4 @@ def verify_host_attestation(
         "eventlog_entries": ev_info.get("entries", 0),
         "eventlog_chain_head": ev_info.get("chain_head"),
         "tpm_present": bool((payload.get("tpm") or {}).get("tpm_present", False)),
-        "shirudo_detected": bool((payload.get("shirudo") or {}).get("detected", False)),
     }

@@ -122,28 +122,30 @@ class KineticWebhookListener:
             # Only permit empty secret when KINETIC_TEST_MODE=1 explicitly initialized secret=None
             return bool(self.explicit_unauthenticated_test)
 
-        auth_header = str(headers.get("Authorization", "") or "")
-        expected_bearer = f"Bearer {self.secret}"
-        if auth_header and hmac.compare_digest(
-            auth_header.encode("utf-8"), expected_bearer.encode("utf-8")
-        ):
-            return True
+        is_non_loopback = not self._is_loopback_host(self.host)
 
-        token_header = str(headers.get("X-Webhook-Token", "") or "")
-        if token_header and hmac.compare_digest(
-            token_header.encode("utf-8"), self.secret.encode("utf-8")
-        ):
-            return True
+        if not is_non_loopback:
+            auth_header = str(headers.get("Authorization", "") or "")
+            expected_bearer = f"Bearer {self.secret}"
+            if auth_header and hmac.compare_digest(
+                auth_header.encode("utf-8"), expected_bearer.encode("utf-8")
+            ):
+                return True
+
+            token_header = str(headers.get("X-Webhook-Token", "") or "")
+            if token_header and hmac.compare_digest(
+                token_header.encode("utf-8"), self.secret.encode("utf-8")
+            ):
+                return True
 
         sig_header = str(headers.get("X-Exultia-Signature", "") or "")
         if sig_header.startswith("sha256="):
             provided = sig_header.split("=", 1)[1].strip()
             ts_header = str(headers.get("X-Exultia-Timestamp", "") or "").strip()
             nonce_header = str(headers.get("X-Exultia-Nonce", "") or "").strip()
-            is_non_loopback = not self._is_loopback_host(self.host)
 
             # Enforce timestamp + single-use nonce anti-replay on non-loopback listeners or whenever supplied
-            if is_non_loopback and not ts_header:
+            if is_non_loopback and (not ts_header or not nonce_header):
                 return False
             if ts_header:
                 try:
@@ -276,6 +278,18 @@ class KineticWebhookListener:
             return 200, {"ok": True, "webhook_event": event}
 
     def handle_defer_payload(self, payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        if self.dry_run:
+            pol_doc = (
+                self.engine.get_patch_policy().to_dict()
+                if self.engine.policy_file.exists()
+                else None
+            )
+            return 200, {
+                "ok": True,
+                "dry_run": True,
+                "message": "Dry-run mode: deferred patch window mutation skipped.",
+                "patch_policy": pol_doc,
+            }
         with self._engine_lock:
             policy = self.engine.get_patch_policy()
             if "off_peak_window" in payload and payload["off_peak_window"]:
@@ -326,7 +340,7 @@ class KineticWebhookListener:
                     )
                 elif parsed.path in ("/api/v1/status", "/webhook/status"):
                     if not listener._verify_auth(self.headers, b""):
-                        listener.engine.log_audit("WEBHOOK_AUTH", parsed.path, "DENIED", "Unauthorized status read attempt")
+                        listener.engine.log_audit("WEBHOOK_AUTH", parsed.path, "DENIED", "Unauthorized status read attempt", sync_cbom=False)
                         self._send_json(401, {"ok": False, "error": "Unauthorized webhook request"})
                         return
                     st = listener.engine.status()
@@ -344,7 +358,7 @@ class KineticWebhookListener:
                     )
                 elif parsed.path in ("/webhook/cbom", "/api/v1/cbom"):
                     if not listener._verify_auth(self.headers, b""):
-                        listener.engine.log_audit("WEBHOOK_AUTH", parsed.path, "DENIED", "Unauthorized CBOM export attempt")
+                        listener.engine.log_audit("WEBHOOK_AUTH", parsed.path, "DENIED", "Unauthorized CBOM export attempt", sync_cbom=False)
                         self._send_json(401, {"ok": False, "error": "Unauthorized webhook request"})
                         return
                     cbom = listener.engine.generate_activity_cbom()
@@ -373,7 +387,7 @@ class KineticWebhookListener:
                 raw_body = self.rfile.read(length) if length > 0 else b""
 
                 if not listener._verify_auth(self.headers, raw_body):
-                    listener.engine.log_audit("WEBHOOK_AUTH", parsed.path, "DENIED", "Invalid webhook token/signature")
+                    listener.engine.log_audit("WEBHOOK_AUTH", parsed.path, "DENIED", "Invalid webhook token/signature", sync_cbom=False)
                     self._send_json(401, {"ok": False, "error": "Unauthorized webhook request"})
                     return
 
@@ -396,9 +410,12 @@ class KineticWebhookListener:
                 elif parsed.path in ("/webhook/rollback", "/api/v1/patch/rollback"):
                     cve_id = payload.get("cve_id")
                     latest = bool(payload.get("latest", not bool(cve_id)))
-                    with listener._engine_lock:
-                        ok = listener.engine.rollback_patch(cve_id=cve_id, latest=latest)
-                    self._send_json(200 if ok else 404, {"ok": ok, "cve_id": cve_id, "latest": latest})
+                    if listener.dry_run:
+                        self._send_json(200, {"ok": True, "dry_run": True, "cve_id": cve_id, "latest": latest})
+                    else:
+                        with listener._engine_lock:
+                            ok = listener.engine.rollback_patch(cve_id=cve_id, latest=latest)
+                        self._send_json(200 if ok else 404, {"ok": ok, "cve_id": cve_id, "latest": latest})
                 else:
                     self._send_json(404, {"ok": False, "error": f"Unknown webhook endpoint {parsed.path}"})
 
@@ -455,11 +472,12 @@ class KineticWebhookListener:
         )
         self._thread.start()
 
-        policy = self.engine.get_patch_policy()
-        policy.webhook_enabled = True
-        policy.webhook_host = self.host
-        policy.webhook_port = self.bound_port
-        self.engine.save_patch_policy(policy)
+        if not self.dry_run:
+            policy = self.engine.get_patch_policy()
+            policy.webhook_enabled = True
+            policy.webhook_host = self.host
+            policy.webhook_port = self.bound_port
+            self.engine.save_patch_policy(policy)
 
         scheme = "https" if self._ssl_context is not None else "http"
         print(f"[Exultia Webhook] Enterprise listener active on {scheme}://{self.host}:{self.bound_port}")

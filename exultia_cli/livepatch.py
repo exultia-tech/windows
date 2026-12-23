@@ -17,7 +17,6 @@ from typing import Any, Dict, List, Optional
 
 from . import __version__
 from .models import SnapshotRecord
-from .shirudo_bridge import correlate_cve_with_shirudo, query_shirudo_status
 
 
 OPEN_SOURCE_KERNEL_LIVEPATCHES: List[Dict[str, Any]] = [
@@ -183,33 +182,8 @@ class KernelLivepatchEngine:
             except Exception:
                 pass
 
-        try:
-            shirudo_st = query_shirudo_status()
-        except Exception:
-            shirudo_st = {"detected": False, "status": "not_installed", "enforcement_healthy": False, "loaded_upatches_count": 0, "upatches_loaded": []}
-
-        shirudo_summary = {
-            "detected": bool(shirudo_st.get("detected", False)),
-            "platform_supported": bool(shirudo_st.get("platform_supported", False)),
-            "status": shirudo_st.get("status", "not_installed"),
-            "reason": shirudo_st.get("reason"),
-            "lsm_attached": bool(shirudo_st.get("lsm_attached", False)),
-            "enforcement_healthy": bool(shirudo_st.get("enforcement_healthy", False)),
-            "tpm_measured_ok": bool(shirudo_st.get("tpm_measured_ok", False)),
-            "tampered": bool(shirudo_st.get("tampered", False)),
-            "tamper_attempts_total": int(shirudo_st.get("tamper_attempts_total") or 0),
-            "integrity_attempts_total": int(shirudo_st.get("integrity_attempts_total") or 0),
-            "loaded_upatches_count": int(shirudo_st.get("loaded_upatches_count") or 0),
-            "upatches_loaded": list(shirudo_st.get("upatches_loaded") or []),
-            "upatches_measured_ok": bool(shirudo_st.get("upatches_measured_ok", False)),
-            "binary_path": shirudo_st.get("binary_path"),
-            "runtime_binary_trusted": bool(shirudo_st.get("runtime_binary_trusted", False)),
-        }
-
         recommended_backend = "not_applicable" if platform.system() != "Linux" else "ebpf+klp"
-        if shirudo_summary["enforcement_healthy"]:
-            recommended_backend = "shirudo+klp" if sys_livepatch else "shirudo"
-        elif platform.system() == "Linux":
+        if platform.system() == "Linux":
             if sys_livepatch and (kpatch_bin or headers_avail):
                 recommended_backend = "klp+ebpf"
             elif btf_vmlinux or kprobes_avail:
@@ -237,14 +211,12 @@ class KernelLivepatchEngine:
             "kpatch_build_installed": kpatch_build_bin,
             "bpftool_installed": bpftool_bin,
             "non_commercial": True,
-            "non_commercial_livepatch_ready": bool(sys_livepatch or btf_vmlinux or kprobes_avail or shirudo_summary["enforcement_healthy"]),
+            "non_commercial_livepatch_ready": bool(sys_livepatch or btf_vmlinux or kprobes_avail),
             "open_source_tiers": [
                 "Tier 1A: eBPF CO-RE (fmod_ret / BPF_LSM / kprobe_events)",
                 "Tier 1B: Upstream Linux CONFIG_LIVEPATCH (<linux/livepatch.h> / kpatch)",
-                "Tier 1S: Shirudo Signed BPF Upatch Runtime (delegated when present)",
             ],
             "recommended_backend": recommended_backend,
-            "shirudo": shirudo_summary,
         }
         return self._cached_caps
 
@@ -357,12 +329,10 @@ class KernelLivepatchEngine:
         """
         t0 = time.time()
         caps = self.probe_kernel_capabilities()
-        shirudo_caps = caps.get("shirudo") if isinstance(caps.get("shirudo"), dict) else {}
         if (
             platform.system() != "Linux"
             and os.environ.get("KINETIC_TEST_MODE") != "1"
             and not (dry_run and custom_staging_dir)
-            and not shirudo_caps.get("enforcement_healthy")
         ):
             return {
                 "mode": mode,
@@ -406,7 +376,17 @@ class KernelLivepatchEngine:
         newly_applied_ids: List[str] = []
         newly_applied_livepatches: List[str] = []
         newly_applied_guards: List[str] = []
-        shirudo_caps = caps.get("shirudo") if isinstance(caps.get("shirudo"), dict) else {}
+        # Snapshot baseline sysctl values ONCE before applying any guards so multiple CVEs
+        # sharing a sysctl (e.g., user.max_user_namespaces) never record '0' as their restore value.
+        baseline_sysctls: Dict[str, str] = {}
+        if platform.system() == "Linux" and not dry_run:
+            for _s in candidates:
+                _sk = str(_s.get("sysctl_guard_key") or "").strip()
+                if _sk and _sk not in baseline_sysctls:
+                    _rc_b, _out_b = self.engine.execute_shell(f"sysctl -n {shlex.quote(_sk)} 2>/dev/null", dry_run=False)
+                    _val_b = (_out_b or "").strip()
+                    if _rc_b == 0 and _val_b and re.fullmatch(r"[0-9A-Za-z._-]+", _val_b):
+                        baseline_sysctls[_sk] = _val_b
 
         for spec in candidates:
             item_t0 = time.time()
@@ -415,81 +395,6 @@ class KernelLivepatchEngine:
             if not re.match(r"^[a-zA-Z0-9_-]+$", cve_id) or not re.match(r"^[a-zA-Z0-9_]+$", mod_name):
                 continue
 
-            # Same-plane interoperability: delegate to Shirudo signed BPF upatches when healthy & loaded
-            shirudo_corr = (
-                correlate_cve_with_shirudo(cve_id, shirudo_caps)
-                if shirudo_caps.get("detected")
-                else None
-            )
-            if mode == "shirudo":
-                if shirudo_caps.get("tampered"):
-                    self.engine.log_audit(
-                        "SHIRUDO_TAMPER_ALERT",
-                        cve_id,
-                        "FAILED",
-                        f"Shirudo integrity alert prevents delegation: {shirudo_caps.get('reason') or shirudo_caps.get('alert_conditions')}",
-                        (time.time() - item_t0) * 1000,
-                    )
-                    continue
-                if not shirudo_caps.get("enforcement_healthy"):
-                    self.engine.log_audit(
-                        "SHIRUDO_DELEGATION_SKIPPED",
-                        cve_id,
-                        "SKIPPED",
-                        f"Shirudo runtime not healthy (status={shirudo_caps.get('status', 'not_installed')})",
-                        (time.time() - item_t0) * 1000,
-                    )
-                    continue
-                if not (shirudo_corr and shirudo_corr.get("loaded_upatch")):
-                    self.engine.log_audit(
-                        "SHIRUDO_DELEGATION_SKIPPED",
-                        cve_id,
-                        "SKIPPED",
-                        f"No loaded Shirudo upatch matched {cve_id}",
-                        (time.time() - item_t0) * 1000,
-                    )
-                    continue
-
-            if (
-                mode in ("auto", "both", "shirudo")
-                and shirudo_caps.get("enforcement_healthy")
-                and shirudo_corr
-                and shirudo_corr.get("loaded_upatch")
-                and shirudo_corr.get("evidence_state") in ("REMEDIATION_VERIFIED", "MITIGATED")
-            ):
-                loaded_up = shirudo_corr["loaded_upatch"]
-                item_ms = (time.time() - item_t0) * 1000
-                ev_state = shirudo_corr["evidence_state"]
-                rec = {
-                    "livepatch_id": f"SHIRUDO-{loaded_up.get('name', cve_id)}",
-                    "cve_id": cve_id,
-                    "title": spec["title"],
-                    "subsystem": spec["subsystem"],
-                    "target_object": spec["target_object"],
-                    "target_symbol": spec["target_symbol"],
-                    "module_name": str(loaded_up.get("name") or mod_name),
-                    "mechanism": "Shirudo Signed BPF Upatch (delegated)",
-                    "backend": "shirudo",
-                    "shirudo_delegated": True,
-                    "shirudo_payload_sha256": loaded_up.get("payload_sha256"),
-                    "evidence_state": ev_state,
-                    "livepatch_verified_in_sysfs": False,
-                    "requires_reboot": False,
-                    "status": "active_shirudo_upatch",
-                    "applied_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                }
-                active_map[cve_id] = rec
-                applied_ids.append(cve_id)
-                newly_applied_ids.append(cve_id)
-                newly_applied_livepatches.append(cve_id)
-                self.engine.log_audit(
-                    "SHIRUDO_DELEGATED_ACTIVE",
-                    cve_id,
-                    ev_state,
-                    f"Delegated to Shirudo signed upatch '{loaded_up.get('name')}' ({loaded_up.get('location')})",
-                    item_ms,
-                )
-                continue
             bundle_dir = self.livepatch_dir / cve_id.lower()
             state_marker = bundle_dir / "livepatch_active.state"
             if not cve_filter and cve_id in active_map and state_marker.exists():
@@ -564,12 +469,7 @@ class KernelLivepatchEngine:
 
             sysctl_key = spec.get("sysctl_guard_key") or ""
             sysctl_val = spec.get("sysctl_guard_val") or ""
-            sysctl_restore = spec.get("sysctl_restore_val") or ""
-            if sysctl_key and platform.system() == "Linux" and not dry_run and os.environ.get("KINETIC_TEST_MODE") != "1":
-                rc_obs, obs_out = self.engine.execute_shell(f"sysctl -n {shlex.quote(sysctl_key)} 2>/dev/null", dry_run=False)
-                obs_clean = (obs_out or "").strip()
-                if rc_obs == 0 and obs_clean and re.fullmatch(r"[0-9A-Za-z._-]+", obs_clean):
-                    sysctl_restore = obs_clean
+            sysctl_restore = baseline_sysctls.get(sysctl_key) or spec.get("sysctl_restore_val") or ""
             interim_filter_cmd = "true"
             interim_unload_cmd = "true"
             nft_table = "exultia_" + re.sub(r"[^a-z0-9_]", "_", str(cve_id or "kernel_guard").lower()).strip("_")[:48]
@@ -835,9 +735,13 @@ class KernelLivepatchEngine:
         if not target:
             return False
 
+        if dry_run:
+            print(f"[Kinetic Kernel Livepatch] [DRY-RUN] Would unload {target['livepatch_id']} ({target['cve_id']}) without mutating live state.")
+            return True
+
         print(f"[Kinetic Kernel Livepatch] Unloading in-memory hotpatch {target['livepatch_id']} ({target['cve_id']})...")
         unload_cmd = target.get("unload_command")
-        if unload_cmd and not target.get("shirudo_delegated"):
+        if unload_cmd:
             spec_lookup = next((s for s in OPEN_SOURCE_KERNEL_LIVEPATCHES if s.get("cve_id", "").upper() == norm), {})
             target_sysctl = str(target.get("sysctl_guard_key") or spec_lookup.get("sysctl_guard_key") or "")
             shared_sysctls = set()
@@ -855,7 +759,7 @@ class KernelLivepatchEngine:
                     " ",
                     unload_cmd,
                 )
-            self.engine.execute_shell(unload_cmd, dry_run=dry_run)
+            self.engine.execute_shell(unload_cmd, dry_run=False)
         marker_raw = target.get("state_marker")
         if marker_raw:
             marker = Path(str(marker_raw))

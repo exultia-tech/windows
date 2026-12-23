@@ -23,7 +23,6 @@ a = Analysis(
         'exultia_cli.webhook',
         'exultia_cli.evidence',
         'exultia_cli.runtime_env',
-        'exultia_cli.shirudo_bridge',
         'exultia_cli.tpm_attest',
         'exultia_cli.exploit_gate',
         'exultia_cli.primitives',

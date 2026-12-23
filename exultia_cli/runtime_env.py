@@ -196,13 +196,13 @@ def configure_network_runtime(
     if eff_http:
         os.environ["HTTP_PROXY"] = eff_http
         os.environ["http_proxy"] = eff_http
-    elif proxy == "" or http_proxy == "":
+    elif proxy == "" or http_proxy == "" or str(proxy or "").strip().lower() in ("none", "direct", "off"):
         os.environ.pop("HTTP_PROXY", None)
         os.environ.pop("http_proxy", None)
     if eff_https:
         os.environ["HTTPS_PROXY"] = eff_https
         os.environ["https_proxy"] = eff_https
-    elif proxy == "" or https_proxy == "":
+    elif proxy == "" or https_proxy == "" or str(proxy or "").strip().lower() in ("none", "direct", "off"):
         os.environ.pop("HTTPS_PROXY", None)
         os.environ.pop("https_proxy", None)
     if eff_no:
@@ -345,12 +345,19 @@ def build_tls_context() -> ssl.SSLContext:
         except Exception:
             pass
 
+    if hasattr(ssl, "VERIFY_X509_STRICT") and hasattr(ctx, "verify_flags"):
+        ctx.verify_flags |= ssl.VERIFY_X509_STRICT
+
     if custom_ca:
         if os.path.abspath(custom_ca) != os.path.abspath(sys_ca or ""):
             _load_custom_ca_into_context(ctx, custom_ca)
-        # Allow real-world corporate/ADCS/proxy root CAs that omit X.509v3 SKI/AKI/KeyUsage
-        # under OpenSSL 3.4+ (Python 3.13+) while keeping full chain + hostname verification.
-        if hasattr(ssl, "VERIFY_X509_STRICT"):
+        # Only relax VERIFY_X509_STRICT when explicitly requested via Exultia's own CA env vars,
+        # never merely because ambient REQUESTS_CA_BUNDLE / CURL_CA_BUNDLE is present.
+        if (
+            (os.environ.get("EXULTIA_CA_BUNDLE") or os.environ.get("EXULTIA_CA_CERT") or _RUNTIME_NETWORK_CONFIG.get("ca_bundle"))
+            and hasattr(ssl, "VERIFY_X509_STRICT")
+            and os.environ.get("EXULTIA_ALLOW_LEGACY_CA_EXTENSIONS") == "1"
+        ):
             ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
     return ctx
 
@@ -429,11 +436,15 @@ class _CredentialStrippingRedirectHandler(urllib.request.HTTPRedirectHandler):
                 or (old_p.netloc or "").lower() != (new_p.netloc or "").lower()
             )
             downgrade = old_scheme == "https" and new_scheme != "https"
-            if cross_origin or downgrade:
+            if downgrade:
+                raise urllib.error.HTTPError(newurl, 403, f"Refusing HTTPS-to-{new_scheme or 'unknown'} redirect downgrade", headers, fp)
+            if cross_origin:
                 for hdr_dict in (new_req.headers, getattr(new_req, "unredirected_hdrs", {})):
                     for k in list(hdr_dict.keys()):
                         if str(k).lower() in _SENSITIVE_REDIRECT_HEADERS:
                             hdr_dict.pop(k, None)
+        except urllib.error.HTTPError:
+            raise
         except Exception:
             for hdr_dict in (new_req.headers, getattr(new_req, "unredirected_hdrs", {})):
                 for k in list(hdr_dict.keys()):
@@ -461,7 +472,11 @@ def open_url(req: Any, timeout: float = 30) -> Any:
         proxy_map["https"] = eff_https
 
     target_url = req.full_url if hasattr(req, "full_url") else str(req)
-    hostname = urllib.parse.urlparse(target_url).hostname
+    parsed_target = urllib.parse.urlparse(target_url)
+    target_scheme = (parsed_target.scheme or "").lower()
+    if target_scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported URL scheme: {target_scheme!r} (only http/https allowed)")
+    hostname = parsed_target.hostname
     handlers: List[Any] = [
         _CredentialStrippingRedirectHandler(),
         urllib.request.HTTPSHandler(context=ctx),
@@ -501,7 +516,7 @@ def clean_host_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         for var in _SENSITIVE_LOADER_VARS:
             env.pop(var, None)
 
-        shim_path = (env.get("EXULTIA_SHIM_PATH") or "").strip()
+        shim_path = (env.get("EXULTIA_SHIM_PATH") or "").strip() if env.get("KINETIC_TEST_MODE") == "1" else ""
         existing_parts = [p for p in (env.get("PATH") or "").split(":") if p]
         merged: List[str] = []
         if shim_path:

@@ -326,6 +326,16 @@ class ProvenanceVerifier:
         if not isinstance(raw, dict):
             return
         ref_now = now_utc or datetime.now(timezone.utc)
+        top_exp_raw = str(raw.get("expiresAt") or "").strip()
+        if top_exp_raw:
+            try:
+                top_exp_dt = datetime.fromisoformat(top_exp_raw.replace("Z", "+00:00"))
+                if top_exp_dt.tzinfo is None:
+                    top_exp_dt = top_exp_dt.replace(tzinfo=timezone.utc)
+                if ref_now > top_exp_dt:
+                    return
+            except Exception:
+                return
         revoked = {
             str(kid).strip()
             for kid in (raw.get("revokedKeyIds") or [])
@@ -363,6 +373,8 @@ class ProvenanceVerifier:
         state_path: Optional[Path] = None,
         explicit_pubkey_hex: Optional[str] = None,
         now_utc: Optional[datetime] = None,
+        persist: bool = True,
+        apply_global: bool = True,
     ) -> Tuple[bool, str]:
         kd = manifest.get("keyDelegation")
         if kd is None:
@@ -411,19 +423,23 @@ class ProvenanceVerifier:
         if not verify_ed25519_signature(bytes.fromhex(root_pub), msg, bytes.fromhex(root_hex_sig)):
             return (False, "KEY_DELEGATION_ROOT_SIGNATURE_INVALID")
 
-        revoked = {
+        with cls._trusted_keys_lock:
+            revoked = set(cls._revoked_key_ids)
+        revoked.update(
             str(kid).strip()
             for kid in (kd.get("revokedKeyIds") or [])
             if str(kid or "").strip()
-        }
-        trusted_file = (state_path.parent / "trusted_keys.json") if state_path is not None else None
-        if trusted_file is not None and trusted_file.is_file():
-            try:
-                prev_raw = json.loads(trusted_file.read_text(encoding="utf-8"))
-                if isinstance(prev_raw, dict):
-                    revoked.update(str(x).strip() for x in (prev_raw.get("revokedKeyIds") or []) if str(x or "").strip())
-            except Exception:
-                pass
+        )
+        trusted_file = (state_path.parent / "trusted_keys.json") if (state_path is not None and persist) else None
+        if state_path is not None:
+            _tf_read = state_path.parent / "trusted_keys.json"
+            if _tf_read.is_file():
+                try:
+                    prev_raw = json.loads(_tf_read.read_text(encoding="utf-8"))
+                    if isinstance(prev_raw, dict):
+                        revoked.update(str(x).strip() for x in (prev_raw.get("revokedKeyIds") or []) if str(x or "").strip())
+                except Exception:
+                    pass
 
         delegated_map: Dict[str, Dict[str, Any]] = {}
         delegated_list: List[Dict[str, Any]] = []
@@ -441,6 +457,9 @@ class ProvenanceVerifier:
                     k_exp_dt = k_exp_dt.replace(tzinfo=timezone.utc)
             except Exception:
                 return (False, f"KEY_DELEGATION_INVALID_KEY_EXPIRY:{kid}")
+            if k_exp_dt > exp_dt:
+                k_exp_dt = exp_dt
+                k_exp_raw = exp_raw
             if kid in revoked or ref_now > k_exp_dt:
                 continue
             roles = [str(r).strip().lower() for r in (entry.get("roles") or ["manifest", "feed", "patch", "attestation"])]
@@ -448,10 +467,11 @@ class ProvenanceVerifier:
             delegated_list.append(rec)
             delegated_map[pk] = {**rec, "roles": set(roles)}
 
-        with cls._trusted_keys_lock:
-            cls._revoked_key_ids.update(revoked)
-            cls._delegated_keys.clear()
-            cls._delegated_keys.update(delegated_map)
+        if apply_global:
+            with cls._trusted_keys_lock:
+                cls._revoked_key_ids.update(revoked)
+                cls._delegated_keys.clear()
+                cls._delegated_keys.update(delegated_map)
 
         if trusted_file is not None:
             trusted_file.parent.mkdir(parents=True, exist_ok=True)
@@ -502,6 +522,7 @@ class ProvenanceVerifier:
         with cls._trusted_keys_lock:
             if clean_kid and clean_kid in cls._revoked_key_ids:
                 return ([], f"Provenance signing key revoked: {clean_kid}")
+            revoked_snap = set(cls._revoked_key_ids)
             delegated_snap = [dict(v) for v in cls._delegated_keys.values()]
 
         if explicit_pubkey_hex:
@@ -520,6 +541,8 @@ class ProvenanceVerifier:
 
         now_dt = datetime.now(timezone.utc)
         for d in delegated_snap:
+            if str(d.get("keyId") or "").strip() in revoked_snap:
+                continue
             roles = d.get("roles") or set()
             if role not in roles and "*" not in roles:
                 continue
@@ -569,7 +592,6 @@ class ProvenanceVerifier:
         "firewall.ensure_rule",
         "registry.ensure_value",
         "kernel.verify_running_version",
-        "shirudo.sync_upatch",
     })
 
     @staticmethod
@@ -803,6 +825,7 @@ class ProvenanceVerifier:
         attestation_doc: Dict[str, Any],
         artifact_path: Optional[str] = None,
         pubkey_hex: Optional[str] = None,
+        expected_artifact_name: Optional[str] = None,
     ) -> Tuple[bool, Dict[str, Any]]:
         """
         Cryptographically verifies an In-Toto SLSA v1.0 DSSE envelope signed with Ed25519
@@ -831,10 +854,13 @@ class ProvenanceVerifier:
                 sig_key_id = str(sig_entry.get("keyid")).strip()
                 break
 
-        if isinstance(attestation_doc, dict) and isinstance(attestation_doc.get("keyDelegation"), dict):
+        has_key_delegation = isinstance(attestation_doc, dict) and isinstance(attestation_doc.get("keyDelegation"), dict)
+        if has_key_delegation:
             kd_ok, kd_msg = cls.verify_and_apply_key_delegation(
                 attestation_doc,
                 explicit_pubkey_hex=pubkey_hex,
+                persist=False,
+                apply_global=True,
             )
             if not kd_ok:
                 return (False, {"error": f"Attestation keyDelegation verification failed: {kd_msg}"})
@@ -847,8 +873,8 @@ class ProvenanceVerifier:
         if pub_err or not candidate_pubs:
             return (False, {"error": pub_err or "Invalid Ed25519 public key hex"})
 
-        # DSSE PAE: "DSSEv1 " + len(type) + " " + type + " " + len(body) + " " + body
-        pae_prefix = f"DSSEv1 {len(payload_type)} {payload_type} {len(payload_bytes)} ".encode("utf-8")
+        # DSSE PAE: "DSSEv1 " + len(type_bytes) + " " + type + " " + len(body) + " " + body
+        pae_prefix = f"DSSEv1 {len(payload_type.encode('utf-8'))} {payload_type} {len(payload_bytes)} ".encode("utf-8")
         pae_bytes = pae_prefix + payload_bytes
 
         sig_valid = False
@@ -879,12 +905,30 @@ class ProvenanceVerifier:
         if not sig_valid:
             return (False, {"error": "DSSE Ed25519 signature verification FAILED", "publicKeyHex": resolved_pub})
 
+        if str(statement.get("_type") or "") != "https://in-toto.io/Statement/v1":
+            return (False, {"error": f"Unexpected DSSE statement _type: {statement.get('_type')!r}"})
+        pred_type = str(statement.get("predicateType") or "")
+        if not pred_type.startswith("https://slsa.dev/provenance/"):
+            return (False, {"error": f"Unexpected DSSE predicateType: {pred_type!r}"})
+
         subjects = statement.get("subject") or []
-        subject_digests = [
-            str((s.get("digest") or {}).get("sha256") or "").lower()
-            for s in subjects
-            if isinstance(s, dict)
-        ]
+        if expected_artifact_name:
+            name_matched_subjects = [
+                s for s in subjects
+                if isinstance(s, dict) and str(s.get("name") or "") == expected_artifact_name
+            ]
+            if not name_matched_subjects:
+                return (False, {"error": f"DSSE subject name mismatch: expected {expected_artifact_name!r}"})
+            subject_digests = [
+                str((s.get("digest") or {}).get("sha256") or "").lower()
+                for s in name_matched_subjects
+            ]
+        else:
+            subject_digests = [
+                str((s.get("digest") or {}).get("sha256") or "").lower()
+                for s in subjects
+                if isinstance(s, dict)
+            ]
 
         artifact_verified: Optional[bool] = None
         computed_sha: Optional[str] = None
@@ -907,6 +951,14 @@ class ProvenanceVerifier:
                         "attestedSubjects": subject_digests,
                     },
                 )
+
+        if has_key_delegation:
+            cls.verify_and_apply_key_delegation(
+                attestation_doc,
+                explicit_pubkey_hex=pubkey_hex,
+                persist=True,
+                apply_global=True,
+            )
 
         return (
             True,
@@ -932,6 +984,7 @@ class ProvenanceVerifier:
         state_path: Optional[Path] = None,
         allow_unkeyed: bool = False,
         now_utc: Optional[datetime] = None,
+        item_ids: Optional[List[str]] = None,
     ) -> Tuple[bool, str]:
         """
         Verifies TUF-style feed snapshot metadata: canonical metadataDigest match,
@@ -977,6 +1030,15 @@ class ProvenanceVerifier:
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", items_digest):
             return (False, "FEED_METADATA_MALFORMED_ITEMS_DIGEST")
 
+        if item_ids is not None:
+            if len(item_ids) != item_count:
+                return (False, f"FEED_METADATA_ITEM_COUNT_MISMATCH:{len(item_ids)}!={item_count}")
+            computed_items_digest = "sha256:" + hashlib.sha256(
+                "\n".join(str(x) for x in item_ids).encode("utf-8")
+            ).hexdigest()
+            if not hmac.compare_digest(computed_items_digest.lower(), items_digest):
+                return (False, f"FEED_METADATA_ITEMS_DIGEST_MISMATCH:{computed_items_digest}!={items_digest}")
+
         canonical_obj = {
             "expiresAt": expires_raw,
             "feedName": feed_name,
@@ -992,11 +1054,16 @@ class ProvenanceVerifier:
         if not hmac.compare_digest(claimed_digest, computed_digest.lower()):
             return (False, f"FEED_METADATA_DIGEST_MISMATCH:{claimed_digest}!={computed_digest}")
 
-        if isinstance(feed_metadata.get("keyDelegation"), dict):
+        # Validate keyDelegation in-memory without persisting to trusted_keys.json until
+        # feedMetadata signature AND snapshotSeq anti-rollback checks have passed.
+        has_feed_kd = isinstance(feed_metadata.get("keyDelegation"), dict)
+        if has_feed_kd:
             kd_ok, kd_msg = cls.verify_and_apply_key_delegation(
                 feed_metadata,
                 state_path=state_path,
                 now_utc=ref_now,
+                persist=False,
+                apply_global=True,
             )
             if not kd_ok:
                 return (False, kd_msg)
@@ -1025,6 +1092,14 @@ class ProvenanceVerifier:
                         return (False, f"FEED_METADATA_ROLLBACK_REPLAY:{snapshot_seq}<{prev_seq}")
                 except Exception:
                     return (False, "FEED_METADATA_STATE_CORRUPT")
+            if has_feed_kd:
+                cls.verify_and_apply_key_delegation(
+                    feed_metadata,
+                    state_path=state_path,
+                    now_utc=ref_now,
+                    persist=True,
+                    apply_global=True,
+                )
             state_path.parent.mkdir(parents=True, exist_ok=True)
             tmp_st_path: Optional[Path] = None
             try:
@@ -1120,14 +1195,18 @@ class ProvenanceVerifier:
         if not hmac.compare_digest(claimed_digest, computed_digest.lower()):
             return (False, f"MIRROR_MANIFEST_DIGEST_MISMATCH:{claimed_digest}!={computed_digest}")
 
-        kd_ok, kd_msg = cls.verify_and_apply_key_delegation(
-            manifest,
-            state_path=state_path,
-            explicit_pubkey_hex=explicit_pubkey_hex,
-            now_utc=ref_now,
-        )
-        if not kd_ok:
-            return (False, kd_msg)
+        has_manifest_kd = isinstance(manifest.get("keyDelegation"), dict)
+        if has_manifest_kd:
+            kd_ok, kd_msg = cls.verify_and_apply_key_delegation(
+                manifest,
+                state_path=state_path,
+                explicit_pubkey_hex=explicit_pubkey_hex,
+                now_utc=ref_now,
+                persist=False,
+                apply_global=True,
+            )
+            if not kd_ok:
+                return (False, kd_msg)
 
         sig = str(manifest.get("signature") or "").strip()
         if sig:
@@ -1154,6 +1233,15 @@ class ProvenanceVerifier:
                         return (False, f"MIRROR_MANIFEST_ROLLBACK_REPLAY:{snapshot_seq}<{prev_seq}")
                 except Exception:
                     return (False, "MIRROR_MANIFEST_STATE_CORRUPT")
+            if has_manifest_kd:
+                cls.verify_and_apply_key_delegation(
+                    manifest,
+                    state_path=state_path,
+                    explicit_pubkey_hex=explicit_pubkey_hex,
+                    now_utc=ref_now,
+                    persist=True,
+                    apply_global=True,
+                )
             state_path.parent.mkdir(parents=True, exist_ok=True)
             tmp_st_path: Optional[Path] = None
             try:
