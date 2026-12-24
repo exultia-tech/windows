@@ -126,21 +126,34 @@ def _check_sysctl_sim(key: str, desired: str, custom_root: Optional[Path] = None
     """Inspect sysctl parameter via both live kernel state and persistent drop-in config."""
     is_freebsd = (platform.system() == "FreeBSD") and custom_root is None
     eff_key, eff_desired = _FREEBSD_SYSCTL_MAP.get(key, (key, desired)) if is_freebsd else (key, desired)
-    conf_file = (
-        (custom_root / "etc" / "sysctl.d" / "99-exultia-drift.conf")
+    conf_candidates = (
+        [
+            custom_root / "etc" / "sysctl.d" / "99-zz-exultia-drift.conf",
+            custom_root / "etc" / "sysctl.d" / "99-exultia-drift.conf",
+        ]
         if custom_root
-        else (Path("/etc/sysctl.conf") if is_freebsd else Path("/etc/sysctl.d/99-exultia-drift.conf"))
+        else (
+            [Path("/etc/sysctl.conf")]
+            if is_freebsd
+            else [
+                Path("/etc/sysctl.d/99-zz-exultia-drift.conf"),
+                Path("/etc/sysctl.d/99-exultia-drift.conf"),
+            ]
+        )
     )
     file_val: Optional[str] = None
-    if conf_file.exists():
-        for line in conf_file.read_text(encoding="utf-8", errors="replace").splitlines():
-            clean = line.strip()
-            if not clean or clean.startswith("#"):
-                continue
-            if "=" in clean:
-                k, v = clean.split("=", 1)
-                if k.strip() == eff_key:
-                    file_val = v.strip()
+    for conf_file in conf_candidates:
+        if conf_file.exists():
+            for line in conf_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                clean = line.strip()
+                if not clean or clean.startswith("#"):
+                    continue
+                if "=" in clean:
+                    k, v = clean.split("=", 1)
+                    if k.strip() == eff_key:
+                        file_val = v.strip()
+            if file_val is not None:
+                break
 
     if custom_root is not None:
         if file_val is not None:
@@ -186,9 +199,9 @@ def _revert_sysctl_sim(key: str, desired: str, custom_root: Optional[Path] = Non
         return (True, f"[DRY-RUN] Revert sysctl {eff_key}={eff_desired}")
 
     conf_file = (
-        (custom_root / "etc" / "sysctl.d" / "99-exultia-drift.conf")
+        (custom_root / "etc" / "sysctl.d" / "99-zz-exultia-drift.conf")
         if custom_root
-        else (Path("/etc/sysctl.conf") if is_freebsd else Path("/etc/sysctl.d/99-exultia-drift.conf"))
+        else (Path("/etc/sysctl.conf") if is_freebsd else Path("/etc/sysctl.d/99-zz-exultia-drift.conf"))
     )
     conf_dir = conf_file.parent
     try:
@@ -628,7 +641,7 @@ def get_authoritative_controls() -> List[ComplianceControl]:
             category="SYSCTL",
             standards=["PCI-DSS-v4.0-2.2.5", "SOX-ITGC-BoundaryProtection"],
             description="Disables packet routing across interfaces to maintain host isolation and prevent rogue gateway routing.",
-            target_path="/etc/sysctl.d/99-exultia-drift.conf",
+            target_path="/etc/sysctl.d/99-zz-exultia-drift.conf",
             desired_value="net.ipv4.ip_forward = 0",
             check_fn=lambda ctrl, root: _check_ip_forward_sim(root),
             revert_fn=lambda ctrl, root, dry: _revert_ip_forward_sim(root, dry)
@@ -639,7 +652,7 @@ def get_authoritative_controls() -> List[ComplianceControl]:
             category="SYSCTL",
             standards=["PCI-DSS-v4.0-2.2.5"],
             description="Prevents the host from advertising false routing tables via ICMP redirect messages.",
-            target_path="/etc/sysctl.d/99-exultia-drift.conf",
+            target_path="/etc/sysctl.d/99-zz-exultia-drift.conf",
             desired_value="net.ipv4.conf.all.send_redirects = 0",
             check_fn=lambda ctrl, root: _check_sysctl_sim("net.ipv4.conf.all.send_redirects", "0", root),
             revert_fn=lambda ctrl, root, dry: _revert_sysctl_sim("net.ipv4.conf.all.send_redirects", "0", root, dry)
@@ -650,7 +663,7 @@ def get_authoritative_controls() -> List[ComplianceControl]:
             category="SYSCTL",
             standards=["PCI-DSS-v4.0-2.2.5"],
             description="Drops packets specifying a pre-configured route to block IP spoofing and perimeter bypass.",
-            target_path="/etc/sysctl.d/99-exultia-drift.conf",
+            target_path="/etc/sysctl.d/99-zz-exultia-drift.conf",
             desired_value="net.ipv4.conf.all.accept_source_route = 0",
             check_fn=lambda ctrl, root: _check_sysctl_sim("net.ipv4.conf.all.accept_source_route", "0", root),
             revert_fn=lambda ctrl, root, dry: _revert_sysctl_sim("net.ipv4.conf.all.accept_source_route", "0", root, dry)
@@ -661,7 +674,7 @@ def get_authoritative_controls() -> List[ComplianceControl]:
             category="SYSCTL",
             standards=["PCI-DSS-v4.0-2.2.5"],
             description="Protects listening sockets against SYN flood denial of service attacks without socket drops.",
-            target_path="/etc/sysctl.d/99-exultia-drift.conf",
+            target_path="/etc/sysctl.d/99-zz-exultia-drift.conf",
             desired_value="net.ipv4.tcp_syncookies = 1",
             check_fn=lambda ctrl, root: _check_sysctl_sim("net.ipv4.tcp_syncookies", "1", root),
             revert_fn=lambda ctrl, root, dry: _revert_sysctl_sim("net.ipv4.tcp_syncookies", "1", root, dry)
@@ -672,7 +685,7 @@ def get_authoritative_controls() -> List[ComplianceControl]:
             category="SYSCTL",
             standards=["PCI-DSS-v4.0-2.2.4", "SOX-ITGC-SystemIntegrity"],
             description="Randomizes memory stack, vdso, heap, and mmap layouts to defeat memory corruption and ROP chain exploits.",
-            target_path="/etc/sysctl.d/99-exultia-drift.conf",
+            target_path="/etc/sysctl.d/99-zz-exultia-drift.conf",
             desired_value="kernel.randomize_va_space = 2",
             check_fn=lambda ctrl, root: _check_sysctl_sim("kernel.randomize_va_space", "2", root),
             revert_fn=lambda ctrl, root, dry: _revert_sysctl_sim("kernel.randomize_va_space", "2", root, dry)
@@ -683,7 +696,7 @@ def get_authoritative_controls() -> List[ComplianceControl]:
             category="SYSCTL",
             standards=["PCI-DSS-v4.0-10.2.1", "SOX-ITGC-DataConfidentiality"],
             description="Blocks memory core dumps from setuid executables to prevent credential and secret leakage to disk.",
-            target_path="/etc/sysctl.d/99-exultia-drift.conf",
+            target_path="/etc/sysctl.d/99-zz-exultia-drift.conf",
             desired_value="fs.suid_dumpable = 0",
             check_fn=lambda ctrl, root: _check_sysctl_sim("fs.suid_dumpable", "0", root),
             revert_fn=lambda ctrl, root, dry: _revert_sysctl_sim("fs.suid_dumpable", "0", root, dry)

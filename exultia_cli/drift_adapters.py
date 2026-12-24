@@ -128,6 +128,10 @@ class PlatformAdapter:
     def is_live_posix(self) -> bool:
         return self.custom_root is None and self.os_family in ("linux", "freebsd", "posix") and os.name != "nt"
 
+    @property
+    def is_live_windows(self) -> bool:
+        return self.custom_root is None and self.os_family == "windows" and os.name == "nt"
+
     def resolve_path(self, abs_path: str) -> Path:
         if self.custom_root is not None:
             return self.custom_root / abs_path.lstrip("/\\")
@@ -225,19 +229,29 @@ class PlatformAdapter:
 
     def run_cmd(self, argv: List[str], timeout: int = 15) -> Optional[Tuple[int, str, str]]:
         """Execute a live host command only when not operating in an isolated custom_root."""
-        if not self.is_live_posix or not argv:
+        if not (self.is_live_posix or self.is_live_windows) or not argv:
             return None
-        exe = resolve_host_binary(
-            argv[0],
-            (
-                f"/usr/sbin/{argv[0]}",
-                f"/sbin/{argv[0]}",
-                f"/usr/bin/{argv[0]}",
-                f"/bin/{argv[0]}",
-                f"/usr/local/sbin/{argv[0]}",
-                f"/usr/local/bin/{argv[0]}",
-            ),
-        )
+        if self.is_live_windows:
+            sysroot = os.environ.get("SystemRoot") or r"C:\Windows"
+            exe = resolve_host_binary(
+                argv[0],
+                (
+                    os.path.join(sysroot, "System32", f"{argv[0]}.exe"),
+                    os.path.join(sysroot, "System32", argv[0]),
+                ),
+            )
+        else:
+            exe = resolve_host_binary(
+                argv[0],
+                (
+                    f"/usr/sbin/{argv[0]}",
+                    f"/sbin/{argv[0]}",
+                    f"/usr/bin/{argv[0]}",
+                    f"/bin/{argv[0]}",
+                    f"/usr/local/sbin/{argv[0]}",
+                    f"/usr/local/bin/{argv[0]}",
+                ),
+            )
         if not exe:
             return None
         try:
@@ -255,7 +269,7 @@ class PlatformAdapter:
     # ── Platform Path Properties ──────────────────────────────────────────────
     @property
     def sysctl_conf_path(self) -> str:
-        return "/etc/sysctl.conf" if self.os_family == "freebsd" else "/etc/sysctl.d/99-exultia-drift.conf"
+        return "/etc/sysctl.conf" if self.os_family == "freebsd" else "/etc/sysctl.d/99-zz-exultia-drift.conf"
 
     @property
     def sshd_main_path(self) -> str:
@@ -347,7 +361,7 @@ class PlatformAdapter:
         """Returns (live_val, persistent_val, eff_key)."""
         eff_key, _ = self.translate_sysctl(key, "")
         persistent_val: Optional[str] = None
-        conf_paths = [self.sysctl_conf_path, "/etc/sysctl.conf"]
+        conf_paths = [self.sysctl_conf_path, "/etc/sysctl.d/99-exultia-drift.conf", "/etc/sysctl.conf"]
         seen_paths: List[str] = []
         for cp in conf_paths:
             if cp not in seen_paths:

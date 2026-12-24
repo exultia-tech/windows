@@ -434,6 +434,13 @@ def _chk_std_002(adapter: PlatformAdapter, policy: DriftPolicyInputs) -> Tuple[C
                     return (ControlState.COMPLIANT, "0 pending security packages", "0", {})
                 if res[0] == 100:
                     return (ControlState.DRIFT, "pending security packages detected", "0", {"output": res[1][:300]})
+    if adapter.os_family == "windows":
+        res = adapter.run_cmd(["sc", "query", "wuauserv"], timeout=8)
+        if res and res[0] == 0:
+            if "RUNNING" in res[1].upper():
+                return (ControlState.COMPLIANT, "wuauserv RUNNING (no pending SLA policy)", "active Windows Update service", {"service": "wuauserv"})
+            return (ControlState.DRIFT, "WUAUSERV_STOPPED", "wuauserv RUNNING", {"service": "wuauserv"})
+        return (ControlState.UNKNOWN, "WUAUSERV_STATUS_UNAVAILABLE", "wuauserv RUNNING", {})
     return (ControlState.UNKNOWN, "PATCH_STATUS_UNAVAILABLE", "verified package manager security update status", {})
 
 
@@ -637,6 +644,13 @@ def _chk_std_007(adapter: PlatformAdapter, policy: DriftPolicyInputs) -> Tuple[C
                 else (ControlState.DRIFT, f"{active} NTPSynchronized={res[1].strip()}", "synchronized=yes", {"service": active})
             )
         return (ControlState.COMPLIANT, f"{active} active", "active", {"service": active})
+    if adapter.os_family == "windows":
+        res = adapter.run_cmd(["sc", "query", "w32time"], timeout=8)
+        if res and res[0] == 0:
+            if "RUNNING" in res[1].upper():
+                return (ControlState.COMPLIANT, "w32time RUNNING", "w32time RUNNING", {"service": "w32time"})
+            return (ControlState.DRIFT, "W32TIME_STOPPED", "w32time RUNNING", {"service": "w32time"})
+        return (ControlState.UNKNOWN, "TIME_SERVICE_STATUS_UNAVAILABLE", "synchronized time service", {})
     return (ControlState.UNKNOWN, "TIME_SERVICE_STATUS_UNAVAILABLE", "synchronized time service", {})
 
 
@@ -805,6 +819,16 @@ def _rem_std_010(adapter: PlatformAdapter, policy: DriftPolicyInputs, dry_run: b
 
 
 def _chk_std_011(adapter: PlatformAdapter, _policy: DriftPolicyInputs) -> Tuple[ControlState, str, str, Dict[str, Any]]:
+    if adapter.os_family == "windows":
+        ev_res = adapter.run_cmd(["sc", "query", "eventlog"], timeout=8)
+        ap_res = adapter.run_cmd(["auditpol", "/get", "/category:*"], timeout=10)
+        if not ev_res or ev_res[0] != 0:
+            return (ControlState.UNKNOWN, "WINDOWS_EVENTLOG_UNAVAILABLE", "EventLog running + auditpol active", {})
+        if "RUNNING" not in ev_res[1].upper():
+            return (ControlState.DRIFT, "WINDOWS_EVENTLOG_STOPPED", "EventLog running", {})
+        if ap_res and ap_res[0] == 0 and ("Success" in ap_res[1] or "Failure" in ap_res[1]):
+            return (ControlState.COMPLIANT, "EventLog RUNNING + auditpol active", "EventLog + auditpol active", {})
+        return (ControlState.DRIFT, "WINDOWS_AUDITPOL_INACTIVE", "auditpol auditing enabled", {})
     rules_path = "/etc/audit/rules.d/99-exultia-baseline.rules"
     txt = adapter.read_text_safe(rules_path)
     if adapter.is_live_posix:
@@ -1117,6 +1141,16 @@ def _chk_std_019(adapter: PlatformAdapter, _policy: DriftPolicyInputs) -> Tuple[
 
 
 def _chk_std_020(adapter: PlatformAdapter, policy: DriftPolicyInputs) -> Tuple[ControlState, str, str, Dict[str, Any]]:
+    if adapter.os_family == "windows":
+        res = adapter.run_cmd(["net", "user", "Guest"], timeout=8)
+        if not res or res[0] != 0:
+            return (ControlState.UNKNOWN, "WINDOWS_GUEST_ACCOUNT_UNAVAILABLE", "Guest account disabled", {})
+        m = re.search(r"(?im)^Account active\s+(\w+)", res[1])
+        if not m:
+            return (ControlState.UNKNOWN, "WINDOWS_GUEST_ACCOUNT_UNPARSEABLE", "Guest account disabled", {})
+        if m.group(1).lower() == "no":
+            return (ControlState.COMPLIANT, "Guest Account active=No", "Guest disabled", {})
+        return (ControlState.DRIFT, f"Guest Account active={m.group(1)}", "Guest disabled", {})
     users = _parse_passwd_entries(adapter)
     if users is None:
         return (ControlState.UNKNOWN, "PASSWD_UNAVAILABLE", "no active guest/default-emergency accounts", {})
@@ -1304,6 +1338,25 @@ def _chk_std_024(adapter: PlatformAdapter, _policy: DriftPolicyInputs) -> Tuple[
 
 
 def _chk_std_025(adapter: PlatformAdapter, policy: DriftPolicyInputs) -> Tuple[ControlState, str, str, Dict[str, Any]]:
+    if adapter.os_family == "windows":
+        res = adapter.run_cmd(["net", "accounts"], timeout=8)
+        if not res or res[0] != 0:
+            return (ControlState.UNKNOWN, "WINDOWS_NET_ACCOUNTS_UNAVAILABLE", "Maximum password age <= 90 days", {})
+        m = re.search(r"(?im)^Maximum password age \(days\):\s*(\S+)", res[1])
+        if not m:
+            return (ControlState.UNKNOWN, "WINDOWS_MAX_PW_AGE_UNPARSEABLE", "<= 90 days", {})
+        raw = m.group(1).strip()
+        if raw.lower() == "unlimited":
+            return (ControlState.DRIFT, "max_pw_age=Unlimited", "<= 90 days", {})
+        try:
+            age = int(raw)
+        except ValueError:
+            return (ControlState.UNKNOWN, f"max_pw_age={raw}", "<= 90 days", {})
+        return (
+            (ControlState.COMPLIANT, f"max_pw_age={age}d", "<= 90 days", {})
+            if 1 <= age <= 90
+            else (ControlState.DRIFT, f"max_pw_age={age}d", "<= 90 days", {})
+        )
     allowed = [a.upper() for a in (policy.password_policy or {}).get("hash_algorithms", ["YESCRYPT", "SHA512", "SHA256"])]
     method = _read_kv_param(adapter, ["/etc/login.defs"], "ENCRYPT_METHOD", " ")
     if method is None:
@@ -1400,6 +1453,25 @@ def _rem_std_027(adapter: PlatformAdapter, policy: DriftPolicyInputs, dry_run: b
 
 
 def _chk_std_028(adapter: PlatformAdapter, policy: DriftPolicyInputs) -> Tuple[ControlState, str, str, Dict[str, Any]]:
+    if adapter.os_family == "windows":
+        res = adapter.run_cmd(["net", "accounts"], timeout=8)
+        if not res or res[0] != 0:
+            return (ControlState.UNKNOWN, "WINDOWS_NET_ACCOUNTS_UNAVAILABLE", "Lockout threshold 1..5", {})
+        m = re.search(r"(?im)^Lockout threshold:\s*(\S+)", res[1])
+        if not m:
+            return (ControlState.UNKNOWN, "WINDOWS_LOCKOUT_UNPARSEABLE", "Lockout threshold 1..5", {})
+        raw = m.group(1).strip()
+        if raw.lower() == "never":
+            return (ControlState.DRIFT, "lockout_threshold=Never", "1 <= threshold <= 5", {})
+        try:
+            thr = int(raw)
+        except ValueError:
+            return (ControlState.UNKNOWN, f"lockout_threshold={raw}", "1 <= threshold <= 5", {})
+        return (
+            (ControlState.COMPLIANT, f"lockout_threshold={thr}", "1 <= threshold <= 5", {})
+            if 1 <= thr <= 5
+            else (ControlState.DRIFT, f"lockout_threshold={thr}", "1 <= threshold <= 5", {})
+        )
     ll = policy.login_lockout or {}
     max_deny = min(5, int(ll.get("deny", 5) or 5))
     deny = _read_kv_param(adapter, ["/etc/security/faillock.conf"], "deny", "=")
@@ -1562,6 +1634,16 @@ def _rem_std_033(adapter: PlatformAdapter, _policy: DriftPolicyInputs, dry_run: 
 
 
 def _chk_std_034(adapter: PlatformAdapter, policy: DriftPolicyInputs) -> Tuple[ControlState, str, str, Dict[str, Any]]:
+    if adapter.os_family == "windows":
+        res = adapter.run_cmd(
+            ["reg", "query", r"HKLM\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp", "/v", "UserAuthentication"],
+            timeout=8,
+        )
+        if not res or res[0] != 0:
+            return (ControlState.UNKNOWN, "RDP_NLA_KEY_UNAVAILABLE", "UserAuthentication=0x1 (RDP NLA enabled)", {})
+        if re.search(r"(?i)UserAuthentication\s+REG_DWORD\s+0x1\b", res[1]):
+            return (ControlState.COMPLIANT, "RDP NLA UserAuthentication=1", "UserAuthentication=1", {})
+        return (ControlState.DRIFT, "RDP_NLA_DISABLED", "UserAuthentication=1", {})
     des = str((policy.ssh_policy or {}).get("permit_root_login", "no")).lower()
     if adapter.read_text_safe(adapter.sshd_main_path) is None and adapter.read_text_safe(adapter.sshd_dropin_path) is None:
         return (ControlState.UNKNOWN, "SSHD_CONFIG_ABSENT", f"PermitRootLogin {des}", {})
@@ -2223,6 +2305,14 @@ def _chk_std_055(adapter: PlatformAdapter, policy: DriftPolicyInputs) -> Tuple[C
 
 
 def _chk_std_056(adapter: PlatformAdapter, _policy: DriftPolicyInputs) -> Tuple[ControlState, str, str, Dict[str, Any]]:
+    if adapter.os_family == "windows":
+        res = adapter.run_cmd(["netsh", "advfirewall", "show", "allprofiles", "state"], timeout=10)
+        if not res or res[0] != 0:
+            return (ControlState.UNKNOWN, "WINDOWS_FIREWALL_STATUS_UNAVAILABLE", "All profiles ON", {})
+        states = re.findall(r"(?im)^State\s+(ON|OFF)\b", res[1])
+        if states and all(s.upper() == "ON" for s in states):
+            return (ControlState.COMPLIANT, f"Windows Firewall ON ({len(states)} profiles)", "All profiles ON", {})
+        return (ControlState.DRIFT, f"Windows Firewall states={states}", "All profiles ON", {})
     st = adapter.read_text_safe("/var/lib/exultia/firewall_status.json")
     if st is not None:
         d = json.loads(st)
@@ -2252,6 +2342,14 @@ def _chk_std_057(adapter: PlatformAdapter, policy: DriftPolicyInputs) -> Tuple[C
     np = policy.network_policy or {}
     if not np.get("default_inbound_deny", True):
         return (ControlState.COMPLIANT, "default deny waived by policy", "waived", {})
+    if adapter.os_family == "windows":
+        res = adapter.run_cmd(["netsh", "advfirewall", "show", "allprofiles", "firewallpolicy"], timeout=10)
+        if not res or res[0] != 0:
+            return (ControlState.UNKNOWN, "WINDOWS_FIREWALL_POLICY_UNAVAILABLE", "BlockInbound on all profiles", {})
+        pols = re.findall(r"(?im)^Firewall Policy\s+(\S+)", res[1])
+        if pols and all(p.lower().startswith("blockinbound") for p in pols):
+            return (ControlState.COMPLIANT, f"Windows Firewall policy={pols}", "BlockInbound*", {})
+        return (ControlState.DRIFT, f"Windows Firewall policy={pols}", "BlockInbound*", {})
     if adapter.is_live_posix:
         ufw = adapter.run_cmd(["ufw", "status", "verbose"], timeout=5)
         if ufw and ufw[0] == 0 and "status: active" in ufw[1].lower():
@@ -2306,6 +2404,18 @@ def _rem_std_057(adapter: PlatformAdapter, policy: DriftPolicyInputs, dry_run: b
 
 
 def _chk_std_058(adapter: PlatformAdapter, policy: DriftPolicyInputs) -> Tuple[ControlState, str, str, Dict[str, Any]]:
+    if adapter.os_family == "windows":
+        res = adapter.run_cmd(
+            ["reg", "query", r"HKLM\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters", "/v", "SMB1"],
+            timeout=8,
+        )
+        if not res:
+            return (ControlState.UNKNOWN, "SMBV1_REGISTRY_UNAVAILABLE", "SMB1 disabled (0 or absent)", {})
+        if res[0] != 0:
+            return (ControlState.COMPLIANT, "SMB1 registry key absent (default disabled on WS2022)", "SMB1=0", {})
+        if re.search(r"(?i)SMB1\s+REG_DWORD\s+0x0\b", res[1]):
+            return (ControlState.COMPLIANT, "SMB1=0 (disabled)", "SMB1=0", {})
+        return (ControlState.DRIFT, "SMBV1_ENABLED", "SMB1=0", {})
     prohibited = [str(s).lower() for s in (policy.network_policy or {}).get("prohibited_legacy_services", ["telnet", "rsh", "rlogin", "rexec", "tftp", "talk", "finger"])]
     found: List[str] = []
     inetd = adapter.read_text_safe("/etc/inetd.conf") or ""
@@ -2601,6 +2711,26 @@ def _rem_std_065(adapter: PlatformAdapter, _policy: DriftPolicyInputs, dry_run: 
 def _chk_std_066(adapter: PlatformAdapter, policy: DriftPolicyInputs) -> Tuple[ControlState, str, str, Dict[str, Any]]:
     approved = set(int(p) if str(p).isdigit() else str(p) for p in ((policy.network_policy or {}).get("approved_listeners") or []))
     listeners: List[Dict[str, Any]] = []
+    if adapter.os_family == "windows":
+        res = adapter.run_cmd(["netstat", "-ano", "-p", "TCP"], timeout=8)
+        if not res or res[0] != 0:
+            return (ControlState.UNKNOWN, "WINDOWS_NETSTAT_UNAVAILABLE", "approved listeners only", {})
+        seen_w: set[int] = set()
+        for ln in res[1].splitlines():
+            parts = ln.split()
+            if len(parts) >= 4 and parts[0].upper() == "TCP" and parts[3].upper() == "LISTENING":
+                port_str = parts[1].rsplit(":", 1)[-1]
+                if port_str.isdigit():
+                    pt = int(port_str)
+                    if pt not in seen_w:
+                        seen_w.add(pt)
+                        listeners.append({"port": pt, "addr": parts[1]})
+        if not approved:
+            return (ControlState.UNKNOWN, f"NO_APPROVED_LISTENERS_POLICY ({len(listeners)} active)", "approved_listeners policy", {"listeners": listeners[:30]})
+        unapproved = [x for x in listeners if x["port"] not in approved]
+        if unapproved:
+            return (ControlState.DRIFT, f"{len(unapproved)} unapproved TCP listeners", "approved listeners only", {"unapproved": unapproved[:20]})
+        return (ControlState.COMPLIANT, f"all {len(listeners)} TCP listeners approved", "approved listeners only", {})
     sim = adapter.read_text_safe("/var/lib/exultia/listeners.json")
     if sim is not None:
         listeners = list(json.loads(sim).get("listeners", []))
@@ -2778,6 +2908,13 @@ def _rem_std_069(adapter: PlatformAdapter, _policy: DriftPolicyInputs, dry_run: 
 
 
 def _chk_std_070(adapter: PlatformAdapter, policy: DriftPolicyInputs) -> Tuple[ControlState, str, str, Dict[str, Any]]:
+    if adapter.os_family == "windows":
+        res = adapter.run_cmd(["sc", "query", "WinDefend"], timeout=8)
+        if not res or res[0] != 0:
+            return (ControlState.UNKNOWN, "WINDEFEND_STATUS_UNAVAILABLE", "WinDefend RUNNING", {})
+        if "RUNNING" in res[1].upper():
+            return (ControlState.COMPLIANT, "WinDefend RUNNING", "WinDefend RUNNING", {})
+        return (ControlState.DRIFT, "WINDEFEND_STOPPED", "WinDefend RUNNING", {})
     if not bool((policy.kernel_policy or {}).get("require_mac", True)):
         return (ControlState.COMPLIANT, "MAC not required by policy", "waived", {})
     st = adapter.read_text_safe("/var/lib/exultia/mac_status.json")
@@ -2961,6 +3098,16 @@ def _rem_std_074(adapter: PlatformAdapter, _policy: DriftPolicyInputs, dry_run: 
 
 
 def _chk_std_075(adapter: PlatformAdapter, policy: DriftPolicyInputs) -> Tuple[ControlState, str, str, Dict[str, Any]]:
+    if adapter.os_family == "windows":
+        tls10 = adapter.run_cmd(["reg", "query", r"HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.0\Server", "/v", "Enabled"], timeout=8)
+        tls12 = adapter.run_cmd(["reg", "query", r"HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.2\Server", "/v", "Enabled"], timeout=8)
+        if tls10 and tls10[0] == 0 and re.search(r"(?i)Enabled\s+REG_DWORD\s+0x1\b", tls10[1]):
+            return (ControlState.DRIFT, "SCHANNEL TLS 1.0 Server Enabled=1", "TLS 1.0 disabled; >= TLS 1.2 enabled", {})
+        if tls12 and tls12[0] == 0 and re.search(r"(?i)Enabled\s+REG_DWORD\s+0x0\b", tls12[1]):
+            return (ControlState.DRIFT, "SCHANNEL TLS 1.2 Server Enabled=0", "TLS >= 1.2 enabled", {})
+        if tls10 is None and tls12 is None:
+            return (ControlState.UNKNOWN, "SCHANNEL_REGISTRY_UNAVAILABLE", "TLS >= 1.2 enforced", {})
+        return (ControlState.COMPLIANT, "SCHANNEL TLS 1.0 not enabled and TLS 1.2 not disabled", "TLS >= 1.2", {})
     cp_file = adapter.read_text_safe("/etc/crypto-policies/config")
     ossl = adapter.read_text_safe("/etc/ssl/openssl.cnf")
     if cp_file is not None:
@@ -3143,11 +3290,11 @@ CONTROL_HANDLERS: Dict[str, Tuple[ApplicabilityFn, CheckFn, Optional[RemediateFn
     "STD-004": (_posix_applicable, _chk_std_004, None, []),
     "STD-005": (_always_applicable, lambda a, p: _chk_std_005_or_006(a, p, is_cfg_mgmt=True), lambda a, p, d: _rem_std_005_or_006(a, p, d, is_cfg_mgmt=True), []),
     "STD-006": (_always_applicable, lambda a, p: _chk_std_005_or_006(a, p, is_cfg_mgmt=False), lambda a, p, d: _rem_std_005_or_006(a, p, d, is_cfg_mgmt=False), []),
-    "STD-007": (_posix_applicable, _chk_std_007, _rem_std_007, []),
+    "STD-007": (_always_applicable, _chk_std_007, _rem_std_007, []),
     "STD-008": (_posix_applicable, _chk_std_008, _rem_std_008, []),
     "STD-009": (_posix_applicable, _chk_std_009, _rem_std_009, []),
     "STD-010": (_app_std_010, _chk_std_010, _rem_std_010, []),
-    "STD-011": (_posix_applicable, _chk_std_011, _rem_std_011, []),
+    "STD-011": (_always_applicable, _chk_std_011, _rem_std_011, []),
     "STD-012": (_posix_applicable, _chk_std_012, _rem_std_012, []),
     "STD-013": (_posix_applicable, _chk_std_013, _rem_std_013, []),
     "STD-014": (_posix_applicable, _chk_std_014, _rem_std_014, []),
@@ -3156,21 +3303,21 @@ CONTROL_HANDLERS: Dict[str, Tuple[ApplicabilityFn, CheckFn, Optional[RemediateFn
     "STD-017": (_posix_applicable, _chk_std_017, _rem_std_017, []),
     "STD-018": (_posix_applicable, _chk_std_018, None, []),
     "STD-019": (_posix_applicable, _chk_std_019, None, []),
-    "STD-020": (_posix_applicable, _chk_std_020, _rem_std_020, ["/etc/passwd"]),
+    "STD-020": (_always_applicable, _chk_std_020, _rem_std_020, ["/etc/passwd"]),
     "STD-021": (_posix_applicable, _chk_std_021, _rem_std_021, ["/etc/passwd", "/etc/shadow"]),
     "STD-022": (_posix_applicable, _chk_std_022, None, []),
     "STD-023": (_posix_applicable, _chk_std_023, _rem_std_023, []),
     "STD-024": (_posix_applicable, _chk_std_024, None, []),
-    "STD-025": (_posix_applicable, _chk_std_025, _rem_std_025, ["/etc/login.defs"]),
+    "STD-025": (_always_applicable, _chk_std_025, _rem_std_025, ["/etc/login.defs"]),
     "STD-026": (_posix_applicable, _chk_std_026, _rem_std_026, ["/etc/security/pwquality.conf"]),
     "STD-027": (_posix_applicable, _chk_std_027, _rem_std_027, ["/etc/login.defs", "/etc/security/pwhistory.conf"]),
-    "STD-028": (_posix_applicable, _chk_std_028, _rem_std_028, ["/etc/security/faillock.conf"]),
+    "STD-028": (_always_applicable, _chk_std_028, _rem_std_028, ["/etc/security/faillock.conf"]),
     "STD-029": (_app_std_029, _chk_std_029, None, []),
     "STD-030": (_posix_applicable, _chk_std_030, _rem_std_030, ["/etc/sudoers"]),
     "STD-031": (_posix_applicable, _chk_std_031, None, []),
     "STD-032": (_posix_applicable, _chk_std_032, _rem_std_032, ["/etc/sudoers.d/99-exultia-drift"]),
     "STD-033": (_app_ssh, _chk_std_033, _rem_std_033, ["/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d/00-exultia-drift.conf"]),
-    "STD-034": (_app_ssh, _chk_std_034, _rem_std_034, ["/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d/00-exultia-drift.conf"]),
+    "STD-034": (lambda a, p: (True, "Applicable on windows (RDP NLA)") if a.os_family == "windows" else _app_ssh(a, p), _chk_std_034, _rem_std_034, ["/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d/00-exultia-drift.conf"]),
     "STD-035": (_app_ssh, _chk_std_035, _rem_std_035, ["/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d/00-exultia-drift.conf"]),
     "STD-036": (_app_ssh, _chk_std_036, _rem_std_036, ["/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d/00-exultia-drift.conf"]),
     "STD-037": (_app_ssh, _chk_std_037, _rem_std_037, ["/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d/00-exultia-drift.conf"]),
@@ -3192,26 +3339,26 @@ CONTROL_HANDLERS: Dict[str, Tuple[ApplicabilityFn, CheckFn, Optional[RemediateFn
     "STD-053": (_posix_applicable, _chk_std_053, _rem_std_053, ["/etc/fstab"]),
     "STD-054": (_posix_applicable, _chk_std_054, _rem_std_054, ["/etc/udev/rules.d/99-exultia-kmem.rules"]),
     "STD-055": (_posix_applicable, _chk_std_055, None, []),
-    "STD-056": (_posix_applicable, _chk_std_056, _rem_std_056, ["/var/lib/exultia/firewall_status.json"]),
-    "STD-057": (_posix_applicable, _chk_std_057, _rem_std_057, ["/etc/exultia/firewall-policy.conf"]),
-    "STD-058": (_posix_applicable, _chk_std_058, _rem_std_058, ["/etc/inetd.conf"]),
+    "STD-056": (_always_applicable, _chk_std_056, _rem_std_056, ["/var/lib/exultia/firewall_status.json"]),
+    "STD-057": (_always_applicable, _chk_std_057, _rem_std_057, ["/etc/exultia/firewall-policy.conf"]),
+    "STD-058": (_always_applicable, _chk_std_058, _rem_std_058, ["/etc/inetd.conf"]),
     "STD-059": (_posix_applicable, _chk_std_059, _rem_std_059, ["/etc/nsswitch.conf"]),
     "STD-060": (_posix_applicable, _chk_std_060, _rem_std_060, []),
     "STD-061": (_posix_applicable, _chk_std_061, _rem_std_061, ["/var/lib/exultia/net_interfaces.json"]),
-    "STD-062": (_app_std_062, lambda a, p: _check_sysctl_set(a, {"net.ipv4.ip_forward": "0"}), lambda a, p, d: _rem_sysctl_set(a, {"net.ipv4.ip_forward": "0"}, d), ["/etc/sysctl.d/99-exultia-drift.conf"]),
-    "STD-063": (_posix_applicable, lambda a, p: _check_sysctl_set(a, {"net.ipv4.conf.all.accept_source_route": "0", "net.ipv4.conf.all.accept_redirects": "0", "net.ipv4.conf.all.send_redirects": "0"}), lambda a, p, d: _rem_sysctl_set(a, {"net.ipv4.conf.all.accept_source_route": "0", "net.ipv4.conf.all.accept_redirects": "0", "net.ipv4.conf.all.send_redirects": "0"}, d), ["/etc/sysctl.d/99-exultia-drift.conf"]),
-    "STD-064": (_posix_applicable, lambda a, p: _check_sysctl_set(a, {"net.ipv4.conf.all.rp_filter": "1", "net.ipv4.tcp_syncookies": "1"}), lambda a, p, d: _rem_sysctl_set(a, {"net.ipv4.conf.all.rp_filter": "1", "net.ipv4.tcp_syncookies": "1"}, d), ["/etc/sysctl.d/99-exultia-drift.conf"]),
-    "STD-065": (_app_std_065, _chk_std_065, _rem_std_065, ["/etc/sysctl.d/99-exultia-drift.conf"]),
-    "STD-066": (_posix_applicable, _chk_std_066, None, []),
+    "STD-062": (_app_std_062, lambda a, p: _check_sysctl_set(a, {"net.ipv4.ip_forward": "0"}), lambda a, p, d: _rem_sysctl_set(a, {"net.ipv4.ip_forward": "0"}, d), ["/etc/sysctl.d/99-zz-exultia-drift.conf"]),
+    "STD-063": (_posix_applicable, lambda a, p: _check_sysctl_set(a, {"net.ipv4.conf.all.accept_source_route": "0", "net.ipv4.conf.all.accept_redirects": "0", "net.ipv4.conf.all.send_redirects": "0"}), lambda a, p, d: _rem_sysctl_set(a, {"net.ipv4.conf.all.accept_source_route": "0", "net.ipv4.conf.all.accept_redirects": "0", "net.ipv4.conf.all.send_redirects": "0"}, d), ["/etc/sysctl.d/99-zz-exultia-drift.conf"]),
+    "STD-064": (_posix_applicable, lambda a, p: _check_sysctl_set(a, {"net.ipv4.conf.all.rp_filter": "1", "net.ipv4.tcp_syncookies": "1"}), lambda a, p, d: _rem_sysctl_set(a, {"net.ipv4.conf.all.rp_filter": "1", "net.ipv4.tcp_syncookies": "1"}, d), ["/etc/sysctl.d/99-zz-exultia-drift.conf"]),
+    "STD-065": (_app_std_065, _chk_std_065, _rem_std_065, ["/etc/sysctl.d/99-zz-exultia-drift.conf"]),
+    "STD-066": (_always_applicable, _chk_std_066, None, []),
     "STD-067": (_app_std_067, _chk_std_067, _rem_std_067, ["/etc/exports"]),
     "STD-068": (_app_std_068, _chk_std_068, _rem_std_068, ["/etc/snmp/snmpd.conf"]),
     "STD-069": (_app_std_069, _chk_std_069, _rem_std_069, ["/etc/vsftpd.conf", "/etc/vsftpd/vsftpd.conf"]),
-    "STD-070": (_posix_applicable, _chk_std_070, _rem_std_070, ["/etc/selinux/config", "/var/lib/exultia/mac_status.json"]),
+    "STD-070": (_always_applicable, _chk_std_070, _rem_std_070, ["/etc/selinux/config", "/var/lib/exultia/mac_status.json"]),
     "STD-071": (_posix_applicable, _chk_std_071, _rem_std_071, []),
     "STD-072": (_posix_applicable, _chk_std_072, _rem_std_072, ["/etc/modprobe.d/99-exultia-blacklist.conf"]),
-    "STD-073": (_posix_applicable, lambda a, p: _check_sysctl_set(a, _std_073_map(p)), lambda a, p, d: _rem_sysctl_set(a, _std_073_map(p), d), ["/etc/sysctl.d/99-exultia-drift.conf"]),
+    "STD-073": (_posix_applicable, lambda a, p: _check_sysctl_set(a, _std_073_map(p)), lambda a, p, d: _rem_sysctl_set(a, _std_073_map(p), d), ["/etc/sysctl.d/99-zz-exultia-drift.conf"]),
     "STD-074": (_app_std_074, _chk_std_074, _rem_std_074, ["/var/lib/exultia/containers_inventory.json"]),
-    "STD-075": (_posix_applicable, _chk_std_075, _rem_std_075, ["/etc/crypto-policies/config", "/etc/ssl/openssl.cnf"]),
+    "STD-075": (_always_applicable, _chk_std_075, _rem_std_075, ["/etc/crypto-policies/config", "/etc/ssl/openssl.cnf"]),
     "STD-076": (_app_std_076, _chk_std_076, _rem_std_076, ["/proc/sys/crypto/fips_enabled"]),
     "STD-077": (_always_applicable, _chk_std_077, _rem_std_077, []),
     "STD-078": (_posix_applicable, _chk_std_078, _rem_std_078, []),

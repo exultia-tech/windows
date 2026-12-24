@@ -79,7 +79,7 @@ class KineticDaemon:
         update_check_interval: Optional[int] = None,
         update_channel: Optional[str] = None,
         update_mirror_urls: Optional[List[str]] = None,
-        allow_downgrade: bool = False,
+        allow_downgrade: Optional[bool] = None,
     ):
         if fullauto and not confirm:
             raise PermissionError(
@@ -365,16 +365,19 @@ class KineticDaemon:
             else:
                 signals["avail_memory"] = ProbeSignal.unassessable("Available RAM metric unavailable")
         else:
-            signals["cpu_load"] = (
-                ProbeSignal.clean("CPU load ratio within safety ceiling", load_val)
-                if load_val is not None
-                else ProbeSignal.unassessable("CPU load metric unavailable")
-            )
-            signals["avail_memory"] = (
-                ProbeSignal.clean("Available RAM above safety floor", mem_val)
-                if mem_val is not None
-                else ProbeSignal.unassessable("Available RAM metric unavailable")
-            )
+            if load_val is not None:
+                signals["cpu_load"] = ProbeSignal.clean("CPU load ratio within safety ceiling", load_val)
+            else:
+                signals["cpu_load"] = ProbeSignal.unassessable("CPU load metric unavailable")
+                if fail_closed_on_unassessable and not self.dry_run and self.simulated_metrics is None:
+                    reasons.append("Canary probe unassessable (fail-closed): CPU load metric unavailable")
+
+            if mem_val is not None:
+                signals["avail_memory"] = ProbeSignal.clean("Available RAM above safety floor", mem_val)
+            else:
+                signals["avail_memory"] = ProbeSignal.unassessable("Available RAM metric unavailable")
+                if fail_closed_on_unassessable and not self.dry_run and self.simulated_metrics is None:
+                    reasons.append("Canary probe unassessable (fail-closed): Available RAM metric unavailable")
 
         is_live_posix = (
             _plat.system() in ("Linux", "FreeBSD")
@@ -1107,10 +1110,16 @@ class KineticDaemon:
                 klp_str = " | 0 kernel livepatches applied"
         else:
             klp_str = ""
-        print(
-            f"[Kinetic Daemon] Cycle complete. Applied {applied_count} hotfixes{klp_str} | "
-            f"Applied {os_patch_applied} OS patches | Reconciled {drift_reverted_count} drifted controls."
-        )
+        if self.dry_run:
+            print(
+                f"[Kinetic Daemon] [DRY-RUN] Cycle complete. Would apply {applied_count} hotfixes{klp_str} | "
+                f"Would apply {os_patch_applied} OS patches | Would reconcile {drift_reverted_count} drifted controls."
+            )
+        else:
+            print(
+                f"[Kinetic Daemon] Cycle complete. Applied {applied_count} hotfixes{klp_str} | "
+                f"Applied {os_patch_applied} OS patches | Reconciled {drift_reverted_count} drifted controls."
+            )
         if not self.dry_run and not locals().get("_fatal_cycle_error", False):
             try:
                 confirmed = self._self_updater.confirm_healthy_boot()

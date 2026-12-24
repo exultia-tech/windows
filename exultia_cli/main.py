@@ -314,7 +314,7 @@ def _add_shared_patch_and_daemon_flags(p: argparse.ArgumentParser, is_daemon: bo
         dest="kernel_livepatch",
         action="store_true",
         default=False,
-        help="Enable open-source zero-reboot Linux kernel livepatching (CONFIG_LIVEPATCH / kpatch + eBPF CO-RE)",
+        help="Verify distro CONFIG_LIVEPATCH (/sys/kernel/livepatch) and apply fail-closed runtime kernel mitigation guards",
     )
     p.add_argument(
         "--no-livepatch", "--no-kernel-livepatch",
@@ -551,6 +551,8 @@ def build_parser() -> argparse.ArgumentParser:
         daemon_parser.add_argument("--auto-update", dest="auto_update", action="store_true", default=True, help="Continuously self-update the Exultia binary from signed TUF mirror releases (default: enabled)")
         daemon_parser.add_argument("--no-auto-update", dest="auto_update", action="store_false", help="Disable automatic binary self-updates during daemon cycles")
         daemon_parser.add_argument("--update-interval", dest="update_check_interval", type=int, default=None, help="Seconds between automatic binary self-update checks (default: 3600)")
+        daemon_parser.add_argument("--update-channel", dest="update_channel", default=None, help="Release update channel (default: stable)")
+        daemon_parser.add_argument("--allow-downgrade", dest="allow_downgrade", action="store_true", default=None, help="Permit self-update downgrades when explicitly forced")
 
     # 2. Core Command: patch (plus hidden legacy aliases `upgrade` and `apply`)
     for cmd_name, default_feed, cmd_help in [
@@ -645,6 +647,7 @@ def build_parser() -> argparse.ArgumentParser:
     status_parser.add_argument("--livepatch", dest="probe_livepatch", action="store_true", help="Include kernel livepatch capability probe and active modules")
     status_parser.add_argument("--test", action="store_true", help="Run self-contained atomic snapshot and sub-second rollback self-test")
     status_parser.add_argument("--behavioral", action="store_true", help="Run deterministic exploit-mitigation & non-breakage behavioral proof gates")
+    status_parser.add_argument("--allow-degraded", dest="allow_degraded", action="store_true", default=False, help="Allow skipped/N/A behavioral gates without failing exit code")
 
     # Hidden backward-compatible subcommands (omitted from `--help` by omitting `help=`)
     lp_parser = subparsers.add_parser("livepatch", parents=[common_parser])
@@ -712,6 +715,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     test_parser = subparsers.add_parser("test", parents=[common_parser])
     test_parser.add_argument("--behavioral", action="store_true", default=False, help="Execute runnable exploit-vs-legitimate-traffic & eventlog tamper gates")
+    test_parser.add_argument("--allow-degraded", dest="allow_degraded", action="store_true", default=False, help="Allow skipped/N/A behavioral gates without failing exit code")
 
     attest_parser = subparsers.add_parser(
         "attest",
@@ -865,9 +869,13 @@ def run_self_test(engine: KineticEngine) -> bool:
 def _print_behavioral_gate_report(beh: Dict[str, Any]) -> None:
     print("\n=== EXULTIA BEHAVIORAL EXPLOIT-VS-NON-BREAKAGE LAB GATE ===")
     print(f"  Platform    : {beh.get('platform')} (root={beh.get('is_root')})")
-    print(f"  Gates Passed: {beh.get('passed_gates')}/{beh.get('total_gates')} ({beh.get('duration_ms')} ms)")
+    print(
+        f"  Gates Passed: {beh.get('passed_gates')}/{beh.get('total_gates')} "
+        f"(skipped={beh.get('skipped_gates', 0)}, na={beh.get('not_applicable_gates', 0)}, "
+        f"failed={beh.get('failed_gates', 0)}, {beh.get('duration_ms')} ms)"
+    )
     for g in beh.get("gates") or []:
-        tag = "PASS" if g.get("passed") else "FAIL"
+        tag = str(g.get("status") or ("PASS" if g.get("passed") else "FAIL"))
         print(f"  • [{tag}] {g.get('id')} [{g.get('mode')}] — {g.get('details')}")
         if g.get("error"):
             print(f"           Error: {g.get('error')}")
@@ -1034,6 +1042,9 @@ def _apply_sideloaded_config_to_args(args: argparse.Namespace, argv: List[str], 
         if hasattr(args, "allow_downgrade") and not _flag_present(argv, "--allow-downgrade"):
             if "allow_downgrade" in prefs:
                 args.allow_downgrade = bool(prefs["allow_downgrade"])
+        if hasattr(args, "update_channel") and not _flag_present(argv, "--update-channel"):
+            if prefs.get("update_channel"):
+                args.update_channel = str(prefs["update_channel"]).strip().lower()
         if hasattr(args, "auto_patch_non_reboot") and not _flag_present(argv, "--non-reboot", "--auto-patch-non-reboot"):
             if "auto_patch_non_reboot" in prefs:
                 args.auto_patch_non_reboot = bool(prefs["auto_patch_non_reboot"])
@@ -1120,6 +1131,9 @@ def _apply_sideloaded_config_to_args(args: argparse.Namespace, argv: List[str], 
     if args.command == "schedule" and hasattr(args, "mode") and not _flag_present(argv, "--mode"):
         if prefs.get("scheduler_mode") in ("auto", "systemd", "cron", "both"):
             args.mode = prefs["scheduler_mode"]
+    if args.command in ("run", "daemon") and hasattr(args, "enable_scheduler") and not _flag_present(argv, "--enable-scheduler"):
+        if prefs.get("scheduler_mode") in ("systemd", "cron", "both"):
+            args.enable_scheduler = prefs["scheduler_mode"]
 
     if hasattr(args, "webhook_listen") and not _flag_present(argv, "--webhook", "--webhook-listen"):
         if "webhook_enabled" in prefs:
@@ -1658,6 +1672,8 @@ def _cli_entry_impl(raw_argv: Optional[List[str]] = None):
             dry_run=args.dry_run,
             auto_update=bool(getattr(args, "auto_update", True)),
             update_check_interval=getattr(args, "update_check_interval", None),
+            update_channel=getattr(args, "update_channel", None),
+            allow_downgrade=getattr(args, "allow_downgrade", None),
         )
         if args.once:
             total = daemon.run_once()
@@ -1933,7 +1949,10 @@ def _cli_entry_impl(raw_argv: Optional[List[str]] = None):
     elif args.command == "status":
         if getattr(args, "test", False) or getattr(args, "behavioral", False):
             if getattr(args, "behavioral", False):
-                beh = run_behavioral_exploit_gate(str(engine.base_dir))
+                beh = run_behavioral_exploit_gate(
+                    str(engine.base_dir),
+                    allow_degraded=bool(getattr(args, "allow_degraded", False)),
+                )
                 if args.json:
                     print(json.dumps(beh, indent=2))
                     sys.exit(0 if beh.get("passed") else 1)
@@ -2170,7 +2189,10 @@ def _cli_entry_impl(raw_argv: Optional[List[str]] = None):
 
     elif args.command == "test":
         if getattr(args, "behavioral", False):
-            beh = run_behavioral_exploit_gate(str(engine.base_dir))
+            beh = run_behavioral_exploit_gate(
+                str(engine.base_dir),
+                allow_degraded=bool(getattr(args, "allow_degraded", False)),
+            )
             if args.json:
                 print(json.dumps(beh, indent=2))
                 sys.exit(0 if beh.get("passed") else 1)
@@ -2565,6 +2587,9 @@ def cli_entry(raw_argv: Optional[List[str]] = None):
     try:
         configure_tls_ca_bundle()
         return _cli_entry_impl(raw_argv)
+    except FileNotFoundError as fnf_err:
+        sys.stderr.write(f"[Exultia Error] {fnf_err}\n")
+        sys.exit(1)
     except BrokenPipeError:
         try:
             devnull = os.open(os.devnull, os.O_WRONLY)

@@ -28,11 +28,19 @@ OPEN_SOURCE_KERNEL_LIVEPATCHES: List[Dict[str, Any]] = [
         "target_object": "vmlinux",
         "target_symbol": "tcp_v4_syn_recv_sock",
         "module_name": "klp_cve_2026_98432",
-        "c_signature": "/* Vendor kpatch-build diff against commit e3f33b0a1d89 required before compiling kernel object */",
+        "c_signature": "struct sock *klp_tcp_v4_syn_recv_sock(const struct sock *sk, struct sk_buff *skb, struct request_sock *req, struct dst_entry *dst, struct request_sock *req_unhash, bool *own_req)",
         "c_patch_body": (
             "    /* Reference template only: production CONFIG_LIVEPATCH modules MUST be built via kpatch-build\n"
             "     * from the distro kernel source matching `uname -r` + upstream commit e3f33b0a1d89\n"
             "     * (rcu_read_lock / inet_opt lifetime fix in tcp_v4_syn_recv_sock). Never load stub functions. */\n"
+            "    (void)sk;\n"
+            "    (void)skb;\n"
+            "    (void)req;\n"
+            "    (void)dst;\n"
+            "    (void)req_unhash;\n"
+            "    if (own_req)\n"
+            "        *own_req = false;\n"
+            "    return NULL;\n"
         ),
         "ebpf_hook_type": "kprobe/tcp_v4_syn_recv_sock",
         "interim_mitigation": "nft raw prerouting ip hdrlength gt 5 tcp flags syn drop",
@@ -279,11 +287,13 @@ class KernelLivepatchEngine:
 
     def generate_ebpf_core_source(self, spec: Dict[str, Any]) -> str:
         """
-        Generates an eBPF CO-RE (`fmod_ret` / `kprobe`) kernel function shield source file.
+        Generates a reference eBPF CO-RE (`fmod_ret` / `kprobe`) skeleton source file.
+        NOTE: Not automatically compiled or loaded by the daemon; operators may compile
+        this reference template separately with clang/bpftool against target vmlinux.h.
         """
         return (
             "// SPDX-License-Identifier: GPL-2.0\n"
-            f"/* Exultia eBPF CO-RE In-Memory Kernel Function Guard: {spec['cve_id']} */\n"
+            f"/* Exultia eBPF CO-RE REFERENCE SKELETON (not auto-compiled/loaded): {spec['cve_id']} */\n"
             "#include \"vmlinux.h\"\n"
             "#include <bpf/bpf_helpers.h>\n"
             "#include <bpf/bpf_tracing.h>\n\n"
@@ -382,11 +392,15 @@ class KernelLivepatchEngine:
         if platform.system() == "Linux" and not dry_run:
             for _s in candidates:
                 _sk = str(_s.get("sysctl_guard_key") or "").strip()
+                _gv = str(_s.get("sysctl_guard_val") or "").strip()
+                _rv = str(_s.get("sysctl_restore_val") or "").strip()
                 if _sk and _sk not in baseline_sysctls:
                     _rc_b, _out_b = self.engine.execute_shell(f"sysctl -n {shlex.quote(_sk)} 2>/dev/null", dry_run=False)
                     _val_b = (_out_b or "").strip()
-                    if _rc_b == 0 and _val_b and re.fullmatch(r"[0-9A-Za-z._-]+", _val_b):
+                    if _rc_b == 0 and _val_b and re.fullmatch(r"[0-9A-Za-z._-]+", _val_b) and _val_b != _gv:
                         baseline_sysctls[_sk] = _val_b
+                    elif _rv:
+                        baseline_sysctls[_sk] = _rv
 
         for spec in candidates:
             item_t0 = time.time()

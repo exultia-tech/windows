@@ -1760,12 +1760,32 @@ webhook_secret =
             try:
                 wm = json.loads(self.watermark_file.read_text(encoding="utf-8"))
                 if isinstance(wm, dict):
-                    license_id = str(wm.get("licenseId") or license_id)
-                    tier = str(wm.get("tier") or tier)
-                    watermark_sig = str(wm.get("signature") or watermark_sig)
+                    wm_sig = str(wm.get("signature") or "").strip()
+                    wm_verified = False
+                    if wm_sig.lower().startswith("ed25519:"):
+                        canon_wm = json.dumps(
+                            {k: v for k, v in wm.items() if k not in ("signature", "keyDelegation")},
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        )
+                        wm_dig = "sha256:" + hashlib.sha256(canon_wm.encode("utf-8")).hexdigest()
+                        wm_verified, _ = ProvenanceVerifier.verify_signature(
+                            wm_dig,
+                            wm_sig,
+                            domain_prefix="exultia-watermark-v1",
+                            role="license",
+                            key_id=str(wm.get("keyId") or "") or None,
+                        )
                     observed_hash = str(wm.get("nodeHashObserved") or node_hash)
-                    if watermark_sig and watermark_sig != "unsigned_local":
-                        verification_status = "server_watermark_reported"
+                    if wm_verified:
+                        license_id = str(wm.get("licenseId") or license_id)
+                        tier = str(wm.get("tier") or tier)
+                        watermark_sig = wm_sig
+                        verification_status = "server_watermark_ed25519_verified"
+                    elif wm_sig and wm_sig != "unsigned_local":
+                        watermark_sig = wm_sig
+                        if verification_status == "unlicensed":
+                            verification_status = "server_watermark_unverified"
             except Exception:
                 pass
 
@@ -1840,15 +1860,15 @@ webhook_secret =
                 )
             return (True, meta, "Verified offline Ed25519 Exultia license key.")
 
-        if tok and re.fullmatch(r"exultia_pat_[A-Za-z0-9._-]{16,}", tok):
-            return (True, meta, "Authenticated Exultia operator token configured.")
+        if not require_fleet_tier and tok and re.fullmatch(r"exultia_pat_[A-Za-z0-9._-]{16,}", tok):
+            return (True, meta, "Authenticated Exultia operator token configured (online server-verified).")
 
         if (
-            meta.get("verificationStatus") == "server_watermark_reported"
+            meta.get("verificationStatus") == "server_watermark_ed25519_verified"
             and str(meta.get("tier") or "").lower() in ("team", "enterprise", "fleet")
-            and str(meta.get("watermarkSignature") or "") not in ("", "unsigned_local")
+            and str(meta.get("watermarkSignature") or "").lower().startswith("ed25519:")
         ):
-            return (True, meta, "Verified server license watermark configured.")
+            return (True, meta, "Verified Ed25519 server license watermark configured.")
 
         if not require_fleet_tier and tok and (
             re.fullmatch(r"ex_free_[0-9a-fA-F]{16,}", tok)
@@ -4355,6 +4375,8 @@ webhook_secret =
                     continue
 
                 distro_target_pkgs = self._extract_pkg_upgrade_targets(explicit_upgrade or "")
+                if distro_target_pkgs and not target_os.startswith("win"):
+                    pkg_name = distro_target_pkgs[0]
 
                 if host_inv is not None:
                     if is_live_linux_host:
@@ -5066,19 +5088,27 @@ webhook_secret =
                     skipped_already_active += 1
                     if not dry_run:
                         m_st = _matched_step2_states_for(rec)
-                        rec.status = "applied_reboot_scheduled" if rec.requires_reboot else "applied"
                         if rec.requires_reboot:
+                            rec.status = "applied_reboot_scheduled"
                             rec.evidence_state = "PENDING_REBOOT"
                         elif "REMEDIATION_VERIFIED" in m_st:
+                            rec.status = "applied"
                             rec.evidence_state = "REMEDIATION_VERIFIED"
                         elif "REMEDIATION_APPLIED" in m_st:
+                            rec.status = "applied"
                             rec.evidence_state = "REMEDIATION_APPLIED"
                         elif "MITIGATED" in m_st:
+                            rec.status = "applied"
                             rec.evidence_state = "MITIGATED"
+                        elif "REMEDIATION_ATTEMPTED" in m_st:
+                            rec.status = "attempted"
+                            rec.evidence_state = "REMEDIATION_ATTEMPTED"
                         else:
-                            rec.evidence_state = "REMEDIATION_APPLIED"
+                            rec.status = "attempted"
+                            rec.evidence_state = "REMEDIATION_ATTEMPTED"
                         rec.applied_at = rec.applied_at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                        rec.verified_at = rec.verified_at or rec.applied_at
+                        if rec.evidence_state in ("REMEDIATION_VERIFIED", "REMEDIATION_APPLIED", "MITIGATED"):
+                            rec.verified_at = rec.verified_at or rec.applied_at
                     continue
                 if _is_blocked_by_step2_eval(rec):
                     skipped_step2_eval_blocked += 1
@@ -6608,8 +6638,7 @@ webhook_secret =
                         continue
                     primary_patches.append(kp)
             else:
-                used_local_primary = True
-                self._emit_notice(f"[Kinetic] Error: Local feed file not found: {clean_fp}\n")
+                raise FileNotFoundError(f"Local feed file not found: {clean_fp}")
 
         operator_key = str(
             token
@@ -6749,17 +6778,19 @@ webhook_secret =
                             )
                             if not m_ok:
                                 raise FeedIntegrityError(f"Feed metadata verification failed: {m_msg}")
-                        elif (
-                            not used_local_primary
-                            and not cve_filter
-                            and not tech_filter
-                            and not bundle_id
-                            and (
-                                os.environ.get("EXULTIA_STRICT_FEED_METADATA") == "1"
-                                or (self.config_dir / "feed_seq_vantage.json").is_file()
+                        elif not used_local_primary:
+                            _strict_fm = os.environ.get("EXULTIA_STRICT_FEED_METADATA") == "1"
+                            _has_seq = (self.config_dir / "feed_seq_vantage.json").is_file()
+                            _parsed_fu = urllib.parse.urlparse(str(full_url or ""))
+                            _is_official_dyn_api = (
+                                _parsed_fu.scheme.lower() == "https"
+                                and (_parsed_fu.hostname or "").lower() == "exultia.tech"
+                                and _parsed_fu.path.rstrip("/") in ("/api/patches/feed", "/api/demo/patches/feed")
                             )
-                        ):
-                            raise FeedIntegrityError("Missing required signed tuf-feed-v1 feedMetadata (anti-strip protection)")
+                            _is_filtered = bool(cve_filter or tech_filter or bundle_id)
+                            if _strict_fm or _has_seq or not _is_official_dyn_api:
+                                if _strict_fm or not (_is_official_dyn_api and _is_filtered):
+                                    raise FeedIntegrityError("Missing required signed tuf-feed-v1 feedMetadata (anti-strip protection)")
                         if has_key_delegation:
                             kd_ok, kd_msg = ProvenanceVerifier.verify_and_apply_key_delegation(
                                 payload,
@@ -8929,6 +8960,11 @@ webhook_secret =
                 self.record_eval_outcome(patch, "NOT_APPLICABLE", v_out[:160])
                 return False
             if not prim_res.ok:
+                if prim_res.rollback_records:
+                    try:
+                        _primitives.rollback_primitives(list(prim_res.rollback_records))
+                    except Exception:
+                        pass
                 if prim_state_hint in ("UNSUPPORTED", "INSUFFICIENT_EVIDENCE"):
                     if not quiet:
                         print(f"[Kinetic] [{prim_state_hint}] {snap_cve_key}: {v_out}")
@@ -9194,6 +9230,11 @@ webhook_secret =
             return True
         else:
             print(f"[Kinetic] [FAILED] Verification Gate FAILED for {snap_cve_key} ({v_out}). Initiating atomic class-scoped rollback [{rb_class}]...")
+            if prim_rollback_records:
+                try:
+                    _primitives.rollback_primitives(prim_rollback_records)
+                except Exception:
+                    pass
             self.rollback_patch(cve_id=snap_cve_key)
             self.log_audit("APPLY", snap_cve_key, "FAILED", f"Verification gate failed: {v_out}", latency)
             if not dry_run:
@@ -9280,25 +9321,40 @@ webhook_secret =
             except Exception:
                 pass
         executed_rb_cmds = set()
+        rollback_unsupported = False
         for snap in target_snaps:
             if not prim_rb_handled and snap.rollback_command and snap.rollback_command != "true" and snap.rollback_command not in executed_rb_cmds:
                 executed_rb_cmds.add(snap.rollback_command)
-                if not quiet:
-                    print(f"[Kinetic] Running rollback command: `{snap.rollback_command}`")
-                invokes_xul = "xul " in snap.rollback_command or "exultia " in snap.rollback_command
-                if invokes_xul and getattr(self, "_in_batch_tx", False):
-                    self.flush_batch_state(reload_from_disk=False)
-                if getattr(self, "_in_batch_tx", False) and platform.system() != "Windows" and not invokes_xul:
-                    rb_res = self._run_posix_batch_patch([snap.rollback_command], "true", allow_dedup=False)
-                    code, out = (rb_res[0], rb_res[2]) if rb_res is not None else self.execute_shell(snap.rollback_command)
-                else:
-                    code, out = self.execute_shell(snap.rollback_command)
-                if invokes_xul and getattr(self, "_in_batch_tx", False):
-                    self.flush_batch_state(reload_from_disk=False)
-                if code != 0 and platform.system() != "Windows":
-                    if not quiet:
-                        print(f"[Kinetic] [FAIL] Rollback command returned {code}: {out}")
+                rb_low = str(snap.rollback_command).strip().lower()
+                is_noop_pkg_rb = (
+                    "requires distro package manager transaction rollback" in rb_low
+                    or (
+                        getattr(snap, "rollback_class", "") == "package_transaction"
+                        and bool(re.match(r"^\s*(?:echo|printf|:|true)\b", rb_low))
+                    )
+                )
+                if is_noop_pkg_rb:
+                    rollback_unsupported = True
                     success = False
+                    if not quiet:
+                        print(f"[Kinetic] [UNSUPPORTED] Automated package downgrade unavailable for {snap.cve_id}: {snap.rollback_command}")
+                else:
+                    if not quiet:
+                        print(f"[Kinetic] Running rollback command: `{snap.rollback_command}`")
+                    invokes_xul = "xul " in snap.rollback_command or "exultia " in snap.rollback_command
+                    if invokes_xul and getattr(self, "_in_batch_tx", False):
+                        self.flush_batch_state(reload_from_disk=False)
+                    if getattr(self, "_in_batch_tx", False) and platform.system() != "Windows" and not invokes_xul:
+                        rb_res = self._run_posix_batch_patch([snap.rollback_command], "true", allow_dedup=False)
+                        code, out = (rb_res[0], rb_res[2]) if rb_res is not None else self.execute_shell(snap.rollback_command)
+                    else:
+                        code, out = self.execute_shell(snap.rollback_command)
+                    if invokes_xul and getattr(self, "_in_batch_tx", False):
+                        self.flush_batch_state(reload_from_disk=False)
+                    if code != 0 and platform.system() != "Windows":
+                        if not quiet:
+                            print(f"[Kinetic] [FAIL] Rollback command returned {code}: {out}")
+                        success = False
 
             if snap.backup_path and Path(snap.backup_path).exists() and not str(snap.target_path).startswith("pkg:"):
                 try:
@@ -9336,7 +9392,7 @@ webhook_secret =
                     print(f"[Kinetic] Error removing file {snap.target_path}: {e}")
                     success = False
 
-            snap.status = "rolled_back" if success else "rollback_failed"
+            snap.status = "rolled_back" if success else ("rollback_unsupported" if rollback_unsupported else "rollback_failed")
 
         latency = (time.perf_counter() - t_exec) * 1000
         primary_rb_class = getattr(target_snaps[0], "rollback_class", "config_file")
@@ -9350,9 +9406,12 @@ webhook_secret =
         if not quiet:
             if success:
                 print(f"[Kinetic] [PASS] Atomic rollback [{primary_rb_class}] completed in {latency:.2f}ms. Host returned to verified baseline.")
+            elif rollback_unsupported:
+                print(f"[Kinetic] [UNSUPPORTED] Automated rollback [{primary_rb_class}] unavailable in {latency:.2f}ms; host package was NOT downgraded.")
             else:
                 print(f"[Kinetic] [FAILED] Atomic rollback [{primary_rb_class}] encountered errors in {latency:.2f}ms; host baseline NOT fully restored.")
-        self.log_audit("ROLLBACK", target_snaps[0].cve_id, "SUCCESS" if success else "PARTIAL", f"Rolled back {len(target_snaps)} snapshot(s) [{primary_rb_class}]", latency)
+        rb_audit_status = "SUCCESS" if success else ("UNSUPPORTED" if rollback_unsupported else "PARTIAL")
+        self.log_audit("ROLLBACK", target_snaps[0].cve_id, rb_audit_status, f"Rolled back {len(target_snaps)} snapshot(s) [{primary_rb_class}]", latency)
         return success
 
     def get_active_cve_ids(self) -> Set[str]:

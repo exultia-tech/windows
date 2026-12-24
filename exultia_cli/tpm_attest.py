@@ -293,6 +293,7 @@ class HashChainedEventLog:
         self.state_dir = Path(state_dir)
         self.log_path = self.state_dir / "remediation_eventlog.jsonl"
         self.anchor_path = self.state_dir / ".remediation_eventlog.anchor.json"
+        self.secondary_anchor_path = self.state_dir / "config" / ".remediation_eventlog.anchor.json"
 
     def _read_tail_state(self) -> Tuple[int, str]:
         if not self.log_path.exists():
@@ -339,10 +340,25 @@ class HashChainedEventLog:
                     prev_seq, prev_digest = self._read_tail_state()
                     seq = prev_seq + 1
 
+                    event_measurement = hashlib.sha256(
+                        _canonical_json_bytes(
+                            {
+                                "prev_chain_digest": prev_digest,
+                                "seq": seq,
+                                "timestamp": timestamp,
+                                "boot_id": boot_id,
+                                "action": str(action),
+                                "target_id": str(target_id),
+                                "status": str(status),
+                                "details_sha256": details_sha256,
+                            }
+                        )
+                    ).hexdigest()
+
                     tpm_extended = False
                     tpm_pcr: Optional[int] = None
                     if extend_tpm:
-                        ok_ext, _ = extend_tpm_pcr_sha256(prev_digest, pcr_index=pcr_index)
+                        ok_ext, _ = extend_tpm_pcr_sha256(event_measurement, pcr_index=pcr_index)
                         tpm_extended = ok_ext
                         tpm_pcr = pcr_index if ok_ext else None
 
@@ -354,6 +370,7 @@ class HashChainedEventLog:
                         "target_id": str(target_id),
                         "status": str(status),
                         "details_sha256": details_sha256,
+                        "tpm_measurement_sha256": event_measurement,
                         "tpm_extended": tpm_extended,
                         "tpm_pcr": tpm_pcr,
                     }
@@ -381,20 +398,20 @@ class HashChainedEventLog:
                             os.chmod(self.log_path, 0o600)
                         except OSError:
                             pass
-                    try:
-                        tmp_anchor = self.anchor_path.with_name(self.anchor_path.name + ".tmp")
-                        tmp_anchor.write_text(
-                            json.dumps({"seq": seq, "chain_digest": chain_digest}, separators=(",", ":")),
-                            encoding="utf-8",
-                        )
-                        if os.name != "nt":
-                            try:
-                                os.chmod(tmp_anchor, 0o600)
-                            except OSError:
-                                pass
-                        os.replace(tmp_anchor, self.anchor_path)
-                    except OSError:
-                        pass
+                    anchor_blob = json.dumps({"seq": seq, "chain_digest": chain_digest}, separators=(",", ":"))
+                    for anc_target in (self.anchor_path, self.secondary_anchor_path):
+                        try:
+                            anc_target.parent.mkdir(parents=True, exist_ok=True)
+                            tmp_anchor = anc_target.with_name(anc_target.name + ".tmp")
+                            tmp_anchor.write_text(anchor_blob, encoding="utf-8")
+                            if os.name != "nt":
+                                try:
+                                    os.chmod(tmp_anchor, 0o600)
+                                except OSError:
+                                    pass
+                            os.replace(tmp_anchor, anc_target)
+                        except OSError:
+                            pass
                     return entry
                 finally:
                     if fcntl is not None:
@@ -403,14 +420,18 @@ class HashChainedEventLog:
     def verify_chain(self) -> Dict[str, Any]:
         anchor_seq = 0
         anchor_digest = ""
-        if self.anchor_path.is_file():
-            try:
-                anc = json.loads(self.anchor_path.read_text(encoding="utf-8"))
-                if isinstance(anc, dict):
-                    anchor_seq = int(anc.get("seq") or 0)
-                    anchor_digest = str(anc.get("chain_digest") or "")
-            except Exception:
-                pass
+        for anc_p in (self.anchor_path, self.secondary_anchor_path):
+            if anc_p.is_file():
+                try:
+                    anc = json.loads(anc_p.read_text(encoding="utf-8"))
+                    if isinstance(anc, dict):
+                        c_seq = int(anc.get("seq") or 0)
+                        c_dig = str(anc.get("chain_digest") or "")
+                        if c_seq > anchor_seq:
+                            anchor_seq = c_seq
+                            anchor_digest = c_dig
+                except Exception:
+                    pass
         if not self.log_path.exists():
             if anchor_seq > 0:
                 return {
@@ -476,6 +497,30 @@ class HashChainedEventLog:
                         "details_sha256": rec.get("details_sha256"),
                     }
                     if rec.get("tpm_fields_hashed"):
+                        if "tpm_measurement_sha256" in rec:
+                            exp_meas = hashlib.sha256(
+                                _canonical_json_bytes(
+                                    {
+                                        "prev_chain_digest": prev_digest,
+                                        "seq": rec.get("seq"),
+                                        "timestamp": rec.get("timestamp"),
+                                        "boot_id": rec.get("boot_id"),
+                                        "action": rec.get("action"),
+                                        "target_id": rec.get("target_id"),
+                                        "status": rec.get("status"),
+                                        "details_sha256": rec.get("details_sha256"),
+                                    }
+                                )
+                            ).hexdigest()
+                            if rec.get("tpm_measurement_sha256") != exp_meas:
+                                return {
+                                    "intact": False,
+                                    "entries": entries,
+                                    "chain_head": prev_digest,
+                                    "broken_at_seq": seq,
+                                    "error": f"TPM measurement digest mismatch at seq {seq}",
+                                }
+                            body["tpm_measurement_sha256"] = rec.get("tpm_measurement_sha256")
                         body["tpm_extended"] = rec.get("tpm_extended")
                         body["tpm_pcr"] = rec.get("tpm_pcr")
                     expected_payload_sha = hashlib.sha256(_canonical_json_bytes(body)).hexdigest()

@@ -13,7 +13,7 @@ Administrators run `exultia.exe` with `SYSTEM` / Administrator privileges. Publi
 
 | Component | Repository / Model | Scope |
 | --- | --- | --- |
-| **Windows Server Host Daemon (`exultia.exe`)** | **This repository (`Elastic-2.0`)** | Native PE32+ client patching engine, WUA COM MSRC installer, IIS/HTTP.sys/SMB/IPv6 typed primitives, Ed25519/DSSE verifier, TUF self-update client, SQLite rollback ledger |
+| **Windows Server Host Daemon (`exultia.exe`)** | **This repository (`Elastic-2.0`)** | Native PE32+ client patching engine, WUA COM MSRC installer, IIS/HTTP.sys/SMB/IPv6 typed primitives, Ed25519/DSSE verifier, TUF self-update client, atomic JSON/JSONL rollback & Ed25519 hash-chained event ledger |
 | **Linux Host Daemon (`exultia` / `xul`)** | [`exultia-tech/linux`](https://github.com/exultia-tech/linux) (`Elastic-2.0`) | `staticx` single-file ELF daemon for Ubuntu, Debian, Rocky/RHEL, and Alpine Linux + 78-control Linux compliance drift engine |
 | **Unified Proof & 9-Gate CI Hub** | [`exultia-tech/demo`](https://github.com/exultia-tech/demo) (`GPL-3.0-or-later`) | Centralized GitHub Actions proofs: SLSA L2 DSSE release verification, reproducible source builds of `linux` & `windows`, 4-distro 9-gate black-box harness & rolling lab reports |
 | **Vantage Engine, 28-Sandbox Lab, PureIDE, Axiom** | **Hosted Cloud Service (`exultia.tech`)** | Threat ingestion (311 sources), fix compiler, lab validation orchestrator, hosted APIs, PureIDE Cloud Builder, 2,000-question Axiom bank |

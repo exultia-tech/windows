@@ -21,5 +21,5 @@ Only the current release channel distributed via `https://exultia.tech/releases/
 ## Cryptographic Verification & Trust Boundaries
 
 - Never bypass `--offline-skip-provenance` or custom trust roots in production.
-- The local daemon executes **typed zero-shell primitives** (`file.install_dropin`, `sysctl.ensure`, `firewall.ensure_rule`, `service.reload`, `wua.install`, `registry.ensure_value`, etc.) rather than arbitrary unverified strings, and checks Ed25519 Digest v2 (`exultia-provenance-v2:...`) + `tuf-feed-v1` metadata signatures before mutating host state.
+- The local daemon executes **typed zero-shell primitives** (`package.ensure_version`, `app_package.ensure_version`, `proxy.install_guard`, `file.install_dropin`, `sysctl.ensure`, `firewall.ensure_rule`, `service.reload`, `registry.ensure_value`) plus WUA COM Windows updates rather than arbitrary unverified strings, and checks Ed25519 Digest v2 (`exultia-provenance-v2:...`) + `tuf-feed-v1` metadata signatures before mutating host state.
 - Server-side Vantage feed compilation, multi-sandbox validation orchestrators, PureIDE Cloud Builder, and Axiom exam banks run as hosted cloud services behind authenticated APIs outside this repository.

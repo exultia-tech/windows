@@ -999,6 +999,12 @@ def _exec_package_ensure_version(params: dict[str, Any], *, dry_run: bool) -> Pr
             if (min_version and min_ver_pkgs)
             else (verified_pkgs if min_version else [])
         )
+        changed = [p for p in verified_pkgs if post_versions.get(p) and post_versions.get(p) != pre_versions.get(p, "")]
+        os_pkg_rollbacks: list[dict[str, Any]] = []
+        if changed:
+            pre_map = {p: str(pre_versions[p]) for p in changed if pre_versions.get(p)}
+            if pre_map:
+                os_pkg_rollbacks.append({"kind": "os_package", "family": family, "packages": pre_map})
         if min_version and eval_pkgs:
             below = []
             for p in eval_pkgs:
@@ -1011,6 +1017,7 @@ def _exec_package_ensure_version(params: dict[str, Any], *, dry_run: bool) -> Pr
                     primitive_type="package.ensure_version",
                     summary=f"Installed package version(s) below min_version {min_version}: {', '.join(below)}",
                     verified=False,
+                    rollback_records=os_pkg_rollbacks,
                     state_hint="FAILED",
                     error="PACKAGE_VERSION_BELOW_MIN",
                 )
@@ -1019,6 +1026,7 @@ def _exec_package_ensure_version(params: dict[str, Any], *, dry_run: bool) -> Pr
                 primitive_type="package.ensure_version",
                 summary=f"Upgraded and verified packages {eval_pkgs} >= {min_version} on {family}",
                 verified=True,
+                rollback_records=os_pkg_rollbacks,
                 state_hint="REMEDIATION_VERIFIED",
                 min_version_verified=True,
             )
@@ -1033,10 +1041,10 @@ def _exec_package_ensure_version(params: dict[str, Any], *, dry_run: bool) -> Pr
                     f"via distro security changelog ({matched_cve}) on {family} -> REMEDIATION_VERIFIED"
                 ),
                 verified=True,
+                rollback_records=os_pkg_rollbacks,
                 state_hint="REMEDIATION_VERIFIED",
                 min_version_verified=True,
             )
-        changed = [p for p in verified_pkgs if post_versions.get(p) and post_versions.get(p) != pre_versions.get(p, "")]
         if changed:
             detail = ", ".join(f"{p}={pre_versions.get(p) or 'none'}->{post_versions[p]}" for p in changed)
             return PrimitiveExecutionResult(
@@ -1044,6 +1052,7 @@ def _exec_package_ensure_version(params: dict[str, Any], *, dry_run: bool) -> Pr
                 primitive_type="package.ensure_version",
                 summary=f"Upgraded packages on {family} ({detail}) without pinned min_version -> REMEDIATION_APPLIED",
                 verified=True,
+                rollback_records=os_pkg_rollbacks,
                 state_hint="REMEDIATION_APPLIED",
                 min_version_verified=False,
             )
@@ -3612,11 +3621,67 @@ def rollback_primitives(rollback_records: list[dict[str, Any]]) -> tuple[bool, s
                             if _rb_p.returncode != 0:
                                 errors.append(f"app_package:composer_rollback_failed:{pkg}:rc={_rb_p.returncode}")
                 _invalidate_app_discovery_cache()
+            elif kind == "os_package":
+                family = str(rec.get("family") or "").strip().lower()
+                pkg_map = rec.get("packages") or {}
+                if not isinstance(pkg_map, dict) or not pkg_map:
+                    errors.append("os_package:missing_packages_map")
+                    continue
+                extra_env = {"DEBIAN_FRONTEND": "noninteractive"} if family in ("ubuntu", "debian") else None
+                for pkg, prev_ver in pkg_map.items():
+                    p_str = str(pkg or "").strip()
+                    v_str = str(prev_ver or "").strip()
+                    if not p_str or not v_str:
+                        errors.append(f"os_package:invalid_target:{p_str}:{v_str}")
+                        continue
+                    if family in ("ubuntu", "debian"):
+                        apt_bin = shutil.which("apt-get")
+                        if not apt_bin:
+                            errors.append(f"os_package:rollback_unavailable:apt-get_missing:{p_str}")
+                            continue
+                        _rb_p = _run_argv(
+                            [apt_bin, "install", "-y", "--allow-downgrades", f"{p_str}={v_str}"],
+                            timeout=180,
+                            extra_env=extra_env,
+                        )
+                    elif family == "rhel":
+                        pm_bin = shutil.which("dnf") or shutil.which("yum")
+                        if not pm_bin:
+                            errors.append(f"os_package:rollback_unavailable:dnf_missing:{p_str}")
+                            continue
+                        _rb_p = _run_argv([pm_bin, "downgrade", "-y", f"{p_str}-{v_str}"], timeout=180)
+                    elif family == "suse":
+                        zyp_bin = shutil.which("zypper")
+                        if not zyp_bin:
+                            errors.append(f"os_package:rollback_unavailable:zypper_missing:{p_str}")
+                            continue
+                        _rb_p = _run_argv([zyp_bin, "--non-interactive", "install", "--oldpackage", f"{p_str}={v_str}"], timeout=180)
+                    elif family == "alpine":
+                        apk_bin = shutil.which("apk")
+                        if not apk_bin:
+                            errors.append(f"os_package:rollback_unavailable:apk_missing:{p_str}")
+                            continue
+                        _rb_p = _run_argv([apk_bin, "add", "--no-cache", f"{p_str}={v_str}"], timeout=180)
+                    else:
+                        errors.append(f"os_package:downgrade_unsupported_family:{family}:{p_str}")
+                        continue
+                    if _rb_p.returncode != 0:
+                        errors.append(f"os_package:downgrade_failed:{p_str}:{v_str}:rc={_rb_p.returncode}")
+                        continue
+                    _PKG_VERSION_CACHE.pop((family, p_str), None)
+                    post_v = _get_pkg_installed_version(family, p_str)
+                    if post_v != v_str:
+                        errors.append(f"os_package:downgrade_verify_mismatch:{p_str}:got={post_v}:expected={v_str}")
             elif kind == "sysctl":
                 key = str(rec["key"])
                 val = str(rec["prev_val"])
-                if SYSCTL_KEY_RE.match(key) and SYSCTL_VAL_RE.match(val) and shutil.which("sysctl"):
-                    _rb_p = _run_argv(["sysctl", "-w", f"{key}={val}"], timeout=10)
+                sysctl_bin = shutil.which("sysctl")
+                if not SYSCTL_KEY_RE.match(key) or not SYSCTL_VAL_RE.match(val):
+                    errors.append(f"sysctl:rollback_invalid_spec:{key}")
+                elif not sysctl_bin:
+                    errors.append(f"sysctl:rollback_unavailable:sysctl_missing:{key}")
+                else:
+                    _rb_p = _run_argv([sysctl_bin, "-w", f"{key}={val}"], timeout=10)
                     if _rb_p.returncode != 0:
                         errors.append(f"sysctl:rollback_failed:{key}:rc={_rb_p.returncode}")
             elif kind == "nft_rule":
@@ -3625,7 +3690,11 @@ def rollback_primitives(rollback_records: list[dict[str, Any]]) -> tuple[bool, s
                 chn = str(rec.get("chain", ""))
                 fam = str(rec.get("family", "inet"))
                 handle = str(rec.get("handle") or "").strip()
-                if nft_bin and TABLE_NAME_RE.match(tbl) and TABLE_NAME_RE.match(chn) and fam in ("ip", "ip6", "inet"):
+                if not (TABLE_NAME_RE.match(tbl) and TABLE_NAME_RE.match(chn) and fam in ("ip", "ip6", "inet")):
+                    errors.append(f"nft_rule:rollback_invalid_spec:{fam}/{tbl}/{chn}")
+                elif not nft_bin:
+                    errors.append(f"nft_rule:rollback_unavailable:nft_missing:{fam}/{tbl}/{chn}")
+                else:
                     if rec.get("added_rule") and handle.isdigit():
                         _rb_p = _run_argv([nft_bin, "delete", "rule", fam, tbl, chn, "handle", handle], timeout=15)
                         if _rb_p.returncode != 0:
@@ -3646,33 +3715,48 @@ def rollback_primitives(rollback_records: list[dict[str, Any]]) -> tuple[bool, s
                 nft_bin = shutil.which("nft")
                 tbl = str(rec.get("table", ""))
                 fam = str(rec.get("family", "inet"))
-                if nft_bin and TABLE_NAME_RE.match(tbl) and fam in ("ip", "ip6", "inet"):
-                    if _run_argv([nft_bin, "-n", "list", "table", fam, tbl], timeout=10).returncode == 0:
-                        _rb_t = _run_argv([nft_bin, "delete", "table", fam, tbl], timeout=15)
-                        if _rb_t.returncode != 0:
-                            errors.append(f"nft_table:delete_failed:{fam}/{tbl}:rc={_rb_t.returncode}")
+                if not (TABLE_NAME_RE.match(tbl) and fam in ("ip", "ip6", "inet")):
+                    errors.append(f"nft_table:rollback_invalid_spec:{fam}/{tbl}")
+                elif not nft_bin:
+                    errors.append(f"nft_table:rollback_unavailable:nft_missing:{fam}/{tbl}")
+                elif _run_argv([nft_bin, "-n", "list", "table", fam, tbl], timeout=10).returncode == 0:
+                    _rb_t = _run_argv([nft_bin, "delete", "table", fam, tbl], timeout=15)
+                    if _rb_t.returncode != 0:
+                        errors.append(f"nft_table:delete_failed:{fam}/{tbl}:rc={_rb_t.returncode}")
             elif kind == "service_state":
                 svc = str(rec.get("service") or "").strip()
                 mgr = str(rec.get("manager") or "systemctl").strip()
-                if svc in ALLOWED_SERVICES:
-                    if mgr == "systemctl" and shutil.which("systemctl"):
+                if svc not in ALLOWED_SERVICES:
+                    errors.append(f"service_state:rollback_invalid_service:{svc}")
+                elif mgr == "systemctl":
+                    sc_bin = shutil.which("systemctl")
+                    if not sc_bin:
+                        errors.append(f"service_state:rollback_unavailable:systemctl_missing:{svc}")
+                    else:
                         if rec.get("was_enabled"):
-                            _rb_e = _run_argv(["systemctl", "enable", svc], timeout=15)
+                            _rb_e = _run_argv([sc_bin, "enable", svc], timeout=15)
                             if _rb_e.returncode != 0:
                                 errors.append(f"service_state:enable_failed:{svc}:rc={_rb_e.returncode}")
                         if rec.get("was_active"):
-                            _rb_s = _run_argv(["systemctl", "start", svc], timeout=15)
+                            _rb_s = _run_argv([sc_bin, "start", svc], timeout=15)
                             if _rb_s.returncode != 0:
                                 errors.append(f"service_state:start_failed:{svc}:rc={_rb_s.returncode}")
-                    elif mgr == "rc-service" and shutil.which("rc-service"):
-                        if rec.get("was_active"):
-                            _rb_s = _run_argv(["rc-service", svc, "start"], timeout=15)
-                            if _rb_s.returncode != 0:
-                                errors.append(f"service_state:rc_start_failed:{svc}:rc={_rb_s.returncode}")
+                elif mgr == "rc-service":
+                    rc_bin = shutil.which("rc-service")
+                    if not rc_bin:
+                        errors.append(f"service_state:rollback_unavailable:rc-service_missing:{svc}")
+                    elif rec.get("was_active"):
+                        _rb_s = _run_argv([rc_bin, svc, "start"], timeout=15)
+                        if _rb_s.returncode != 0:
+                            errors.append(f"service_state:rc_start_failed:{svc}:rc={_rb_s.returncode}")
             elif kind in ("iptables_raw", "iptables_filter"):
                 ipt_bin = shutil.which("iptables")
                 del_args = rec.get("del_args")
-                if ipt_bin and isinstance(del_args, list) and del_args:
+                if not (isinstance(del_args, list) and del_args):
+                    errors.append(f"{kind}:rollback_invalid_spec")
+                elif not ipt_bin:
+                    errors.append(f"{kind}:rollback_unavailable:iptables_missing")
+                else:
                     _rb_i = _run_argv([ipt_bin, *[str(a) for a in del_args]], timeout=15)
                     if _rb_i.returncode != 0:
                         errors.append(f"{kind}:delete_failed:rc={_rb_i.returncode}")
@@ -3877,6 +3961,8 @@ def execute_primitives(
             )
 
     if state_hint == "APP_ACTIVE_UNMANAGED":
+        if all_rollbacks:
+            rollback_primitives(all_rollbacks)
         return PrimitiveExecutionResult(
             ok=False,
             primitive_type="app_package.ensure_version",
@@ -3888,6 +3974,8 @@ def execute_primitives(
         )
 
     if state_hint == "APP_UNPINNED_MIN_VERSION":
+        if all_rollbacks:
+            rollback_primitives(all_rollbacks)
         return PrimitiveExecutionResult(
             ok=False,
             primitive_type="app_package.ensure_version",

@@ -446,6 +446,12 @@ class SelfUpdater:
         self.check_interval_sec = max(60, int(check_interval_sec or DEFAULT_UPDATE_CHECK_INTERVAL_SEC))
         self.allow_downgrade = bool(allow_downgrade)
         self.target_binary = resolve_running_binary_path(target_binary)
+        self._initial_binary_sha256: Optional[str] = None
+        if self.target_binary and self.target_binary.is_file():
+            try:
+                self._initial_binary_sha256 = sha256_file(self.target_binary)
+            except OSError:
+                self._initial_binary_sha256 = None
         self.current_version = str(current_version or __version__).strip()
         env_custom = (
             os.environ.get("EXULTIA_PROVENANCE_PUBKEY")
@@ -1006,6 +1012,7 @@ class SelfUpdater:
         to_version: str,
         from_sha: str,
         to_sha: str,
+        preserve_existing_backup: bool = False,
     ) -> Path:
         """
         Atomically replace `target_bin` with `staged_bin`, saving previous binary to `<target>.prev`
@@ -1027,10 +1034,14 @@ class SelfUpdater:
             "rolled_back": False,
         }
 
+        preserve_existing_backup = bool(
+            preserve_existing_backup
+            or (from_sha and to_sha and hmac.compare_digest(from_sha, to_sha) and backup_path.is_file())
+        )
         if os.name == "nt":
             # Windows: rename running exe -> .prev, then move staged -> exe
             _harden_windows_file_acl(staged_bin)
-            if backup_path.exists():
+            if not preserve_existing_backup and backup_path.exists():
                 try:
                     backup_path.unlink()
                 except OSError:
@@ -1046,16 +1057,32 @@ class SelfUpdater:
             except OSError:
                 pass
 
-            os.replace(target_bin, backup_path)
-            try:
-                os.replace(staged_bin, target_bin)
-            except Exception:
-                # Immediately roll back rename if moving new binary into place failed!
+            if preserve_existing_backup:
+                stale_same = Path(str(target_bin) + f".same.{os.getpid()}")
+                os.replace(target_bin, stale_same)
                 try:
-                    os.replace(backup_path, target_bin)
+                    os.replace(staged_bin, target_bin)
+                except Exception:
+                    try:
+                        os.replace(stale_same, target_bin)
+                    except OSError:
+                        pass
+                    raise
+                try:
+                    stale_same.unlink()
                 except OSError:
                     pass
-                raise
+            else:
+                os.replace(target_bin, backup_path)
+                try:
+                    os.replace(staged_bin, target_bin)
+                except Exception:
+                    # Immediately roll back rename if moving new binary into place failed!
+                    try:
+                        os.replace(backup_path, target_bin)
+                    except OSError:
+                        pass
+                    raise
             _harden_windows_file_acl(target_bin)
             self._update_windows_sibling_aliases(target_bin)
         else:
@@ -1064,7 +1091,8 @@ class SelfUpdater:
                 st_mode = stat.S_IMODE(target_bin.stat().st_mode)
             except OSError:
                 st_mode = 0o700
-            _copy_file_atomic(target_bin, backup_path, mode=st_mode)
+            if not preserve_existing_backup:
+                _copy_file_atomic(target_bin, backup_path, mode=st_mode)
             try:
                 os.chmod(staged_bin, st_mode)
             except OSError:
@@ -1343,7 +1371,19 @@ class SelfUpdater:
                 }
 
             assert self.target_binary is not None
-            from_sha = sha256_file(self.target_binary) if self.target_binary.is_file() else ""
+            disk_from_sha = sha256_file(self.target_binary) if self.target_binary.is_file() else ""
+            from_sha = disk_from_sha
+            external_replace_detected = bool(
+                disk_from_sha and hmac.compare_digest(disk_from_sha, staged_sha)
+            )
+            if external_replace_detected:
+                if self._initial_binary_sha256 and not hmac.compare_digest(self._initial_binary_sha256, staged_sha):
+                    from_sha = self._initial_binary_sha256
+                self._record_audit(
+                    "SELF_UPDATE_BACKUP_PRESERVED",
+                    "WARN",
+                    f"Target binary already matched staged SHA-256 ({staged_sha[:16]}...); refusing to overwrite existing .prev backup.",
+                )
 
             # 6. Atomic swap + backup + pending_update.json
             backup_path = self._swap_binary_atomically(
@@ -1353,6 +1393,7 @@ class SelfUpdater:
                 to_version=remote_ver,
                 from_sha=from_sha,
                 to_sha=staged_sha,
+                preserve_existing_backup=external_replace_detected,
             )
 
             state = self.load_state()
