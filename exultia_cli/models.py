@@ -189,8 +189,15 @@ def _synthesize_vantage_mitigation_commands(
             if ip_v and ip_v not in seen_ip:
                 seen_ip.add(ip_v)
                 valid_ips.append(ip_v)
-        sample_ips = valid_ips[:50] if valid_ips else ["192.0.2.1"]
-        route_ips = valid_ips[:25] if valid_ips else ["192.0.2.1"]
+        if not valid_ips:
+            return (
+                "No valid threat IPs supplied in feed; skipped blocklist write.",
+                [],
+                "false",
+                "true",
+            )
+        sample_ips = valid_ips[:50]
+        route_ips = valid_ips[:25]
         list_path = f"/etc/exultia/blocklists/ipsum-{day_str}.list"
         ip_payload = "\\n".join(sample_ips)
         nft_set_lit = ", ".join(sample_ips)
@@ -277,38 +284,52 @@ def _synthesize_vantage_mitigation_commands(
                 c2_domains.append(dom_v)
 
         ioc_path = f"/etc/exultia/blocklists/threatfox-{day_str}.iocs"
-        hash_path = f"/etc/exultia/blocklists/threatfox-{day_str}.sha256"
-        spool_hash_path = f"/var/lib/exultia/spool/threatfox-{day_str}.sha256"
-        safe_raw = [re.sub(r'["$`\\]', "", str(x)) for x in (ind_list[:50] if ind_list else ["192.0.2.254"])]
+        if not c2_ips and not c2_domains:
+            return (
+                "No valid ThreatFox C2 IPs or domains supplied; skipped blocklist write.",
+                [],
+                "false",
+                "true",
+            )
+        safe_raw = [re.sub(r'["$`\\]', "", str(x)) for x in ind_list[:50]]
         ioc_payload = "\\n".join(safe_raw)
-        hash_payload = "\\n".join(hashes[:50] if hashes else ["e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"])
-        hosts_deny_ips = ", ".join(c2_ips[:25] if c2_ips else ["192.0.2.254"])
-        hosts_sinkhole = "\\n".join(f"0.0.0.0 {d}" for d in (c2_domains[:25] if c2_domains else ["c2-sinkhole.invalid"]))
-        bh_ips = c2_ips[:20] if c2_ips else ["192.0.2.254"]
-        bh_add = "; ".join(f"ip route replace blackhole {ip}/32 2>/dev/null || true" for ip in bh_ips)
-        bh_del = "; ".join(f"ip route del blackhole {ip}/32 2>/dev/null || true" for ip in bh_ips)
+        hosts_deny_ips = ", ".join(c2_ips[:25]) if c2_ips else ""
+        hosts_sinkhole = "\\n".join(f"0.0.0.0 {d}" for d in c2_domains[:25]) if c2_domains else ""
+        bh_ips = c2_ips[:20]
+        bh_add = "; ".join(f"ip route replace blackhole {ip}/32 2>/dev/null || true" for ip in bh_ips) if bh_ips else "true"
+        bh_del = "; ".join(f"ip route del blackhole {ip}/32 2>/dev/null || true" for ip in bh_ips) if bh_ips else "true"
 
         summary = (
-            f"Consolidated Daily ThreatFox Malware IoC Digest ({day_str}): Block {len(c2_ips)} C2 IPs, "
-            f"sinkhole {len(c2_domains)} botnet domains in /etc/hosts, and enforce {len(hashes)} malware hashes."
+            f"Consolidated Daily ThreatFox Malware IoC Digest ({day_str}): Block {len(c2_ips)} C2 IPs and "
+            f"sinkhole {len(c2_domains)} botnet domains in /etc/hosts."
         )
         cmds = [
             "mkdir -p /etc/exultia/blocklists /var/lib/exultia/spool",
             f'printf "%b\\n" "{ioc_payload}" > {ioc_path}',
-            f'printf "%b\\n" "{hash_payload}" > {hash_path}',
-            f"cp {hash_path} {spool_hash_path} 2>/dev/null || true",
-            f"touch /etc/hosts.deny && sed -i '/# BEGIN EXULTIA-THREATFOX-{day_str}/,/# END EXULTIA-THREATFOX-{day_str}/d' /etc/hosts.deny 2>/dev/null || true",
-            f'printf "# BEGIN EXULTIA-THREATFOX-{day_str}\\nALL: {hosts_deny_ips}\\n# END EXULTIA-THREATFOX-{day_str}\\n" >> /etc/hosts.deny',
-            f"touch /etc/hosts && sed -i '/# BEGIN EXULTIA-THREATFOX-{day_str}/,/# END EXULTIA-THREATFOX-{day_str}/d' /etc/hosts 2>/dev/null || true",
-            f'printf "# BEGIN EXULTIA-THREATFOX-{day_str}\\n{hosts_sinkhole}\\n# END EXULTIA-THREATFOX-{day_str}\\n" >> /etc/hosts',
+            *(
+                [
+                    f"touch /etc/hosts.deny && sed -i '/# BEGIN EXULTIA-THREATFOX-{day_str}/,/# END EXULTIA-THREATFOX-{day_str}/d' /etc/hosts.deny 2>/dev/null || true",
+                    f'printf "# BEGIN EXULTIA-THREATFOX-{day_str}\\nALL: {hosts_deny_ips}\\n# END EXULTIA-THREATFOX-{day_str}\\n" >> /etc/hosts.deny',
+                ]
+                if hosts_deny_ips
+                else []
+            ),
+            *(
+                [
+                    f"touch /etc/hosts && sed -i '/# BEGIN EXULTIA-THREATFOX-{day_str}/,/# END EXULTIA-THREATFOX-{day_str}/d' /etc/hosts 2>/dev/null || true",
+                    f'printf "# BEGIN EXULTIA-THREATFOX-{day_str}\\n{hosts_sinkhole}\\n# END EXULTIA-THREATFOX-{day_str}\\n" >> /etc/hosts',
+                ]
+                if hosts_sinkhole
+                else []
+            ),
             f"({bh_add})",
         ]
-        verify = f'test -s {ioc_path} && grep -q "BEGIN EXULTIA-THREATFOX-{day_str}" /etc/hosts.deny && grep -q "BEGIN EXULTIA-THREATFOX-{day_str}" /etc/hosts'
+        verify = f'test -s {ioc_path}' + (f' && grep -q "BEGIN EXULTIA-THREATFOX-{day_str}" /etc/hosts.deny' if hosts_deny_ips else '') + (f' && grep -q "BEGIN EXULTIA-THREATFOX-{day_str}" /etc/hosts' if hosts_sinkhole else '')
         rollback = (
             f"sed -i '/# BEGIN EXULTIA-THREATFOX-{day_str}/,/# END EXULTIA-THREATFOX-{day_str}/d' /etc/hosts.deny 2>/dev/null || true; "
             f"sed -i '/# BEGIN EXULTIA-THREATFOX-{day_str}/,/# END EXULTIA-THREATFOX-{day_str}/d' /etc/hosts 2>/dev/null || true; "
             f"({bh_del}); "
-            f"rm -f {ioc_path} {hash_path} {spool_hash_path}"
+            f"rm -f {ioc_path}"
         )
         return summary, cmds, verify, rollback
 
@@ -357,16 +378,13 @@ def _synthesize_vantage_mitigation_commands(
         return summary, cmds, verify, rollback
 
     if "brotli" in title_l or "brotli" in safe_pkg:
-        conf_path = f"/etc/exultia/mitigations/compression-{slug_cve}.conf"
-        summary = "Upgrade libbrotli1/brotli packages, clamp HTTP decompression stream buffers, and refresh shared library cache."
+        summary = "Upgrade libbrotli1/brotli packages and refresh shared library cache."
         cmds = [
-            "mkdir -p /etc/exultia/mitigations",
-            "if command -v dpkg-query >/dev/null 2>&1 && dpkg-query -W -f='${Status}' libbrotli1 2>/dev/null | grep -q 'install ok installed'; then DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=30 install --only-upgrade -y libbrotli1 brotli; elif command -v apk >/dev/null 2>&1 && apk info -e brotli-libs >/dev/null 2>&1; then apk upgrade --no-cache brotli-libs brotli; elif command -v dnf >/dev/null 2>&1 && rpm -q libbrotli >/dev/null 2>&1; then dnf upgrade -y libbrotli brotli; fi",
-            f'printf "CVE=%s\\nLIBRARY=libbrotli1\\nDECOMPRESSION_CLAMP=ENFORCED\\n" "{safe_cve}" > {conf_path}',
+            "if command -v dpkg-query >/dev/null 2>&1 && dpkg-query -W -f='${Status}' libbrotli1 2>/dev/null | grep -q 'install ok installed'; then DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=30 install --only-upgrade -y libbrotli1 brotli; elif command -v apk >/dev/null 2>&1 && apk info -e brotli-libs >/dev/null 2>&1; then apk upgrade --no-cache brotli-libs brotli; elif command -v dnf >/dev/null 2>&1 && rpm -q libbrotli >/dev/null 2>&1; then dnf upgrade -y libbrotli brotli; else echo 'NOT_APPLICABLE: brotli package not installed'; exit 2; fi",
             "(command -v ldconfig >/dev/null 2>&1 && ldconfig 2>/dev/null) || true",
         ]
-        verify = f'test -s {conf_path} && grep -q "DECOMPRESSION_CLAMP=ENFORCED" {conf_path}'
-        rollback = f"rm -f {conf_path}"
+        verify = "if command -v dpkg-query >/dev/null 2>&1 && dpkg-query -W -f='${Status}' libbrotli1 2>/dev/null | grep -q 'install ok installed'; then dpkg-query -W -f='${Version}' libbrotli1; elif command -v apk >/dev/null 2>&1 && apk info -e brotli-libs >/dev/null 2>&1; then apk info -v brotli-libs; elif command -v dnf >/dev/null 2>&1 && rpm -q libbrotli >/dev/null 2>&1; then rpm -q libbrotli; else exit 2; fi"
+        rollback = "echo 'IRREVERSIBLE_PACKAGE_UPGRADE: manual package downgrade required' >&2; exit 2"
         return summary, cmds, verify, rollback
 
     if "io_uring" in title_l or "io-uring" in title_l:

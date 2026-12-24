@@ -509,6 +509,16 @@ _POSIX_ADMIN_DIRS = (
 )
 
 
+def is_test_mode() -> bool:
+    """
+    Returns True ONLY when KINETIC_TEST_MODE=1 is set in an unfrozen source checkout.
+    Compiled standalone binaries (`sys.frozen`) unconditionally disable all test bypasses.
+    """
+    if getattr(sys, "frozen", False):
+        return False
+    return os.environ.get("KINETIC_TEST_MODE") == "1"
+
+
 def clean_host_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     """Return a clean copy of os.environ safe for invoking host OS utilities."""
     env = os.environ.copy()
@@ -516,7 +526,7 @@ def clean_host_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         for var in _SENSITIVE_LOADER_VARS:
             env.pop(var, None)
 
-        shim_path = (env.get("EXULTIA_SHIM_PATH") or "").strip() if env.get("KINETIC_TEST_MODE") == "1" else ""
+        shim_path = (env.get("EXULTIA_SHIM_PATH") or "").strip() if is_test_mode() else ""
         existing_parts = [p for p in (env.get("PATH") or "").split(":") if p]
         merged: List[str] = []
         if shim_path:

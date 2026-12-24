@@ -23,6 +23,7 @@ import threading
 from typing import Dict, Any, List, Optional, Tuple
 
 from .models import KineticPatch
+from .runtime_env import is_test_mode
 
 # Pure-Python RFC 8032 Ed25519 signature verification constants (zero external deps)
 _ED25519_Q = 2**255 - 19
@@ -300,7 +301,7 @@ class ProvenanceVerifier:
         to protect the compiled-in trust root (H1); allowed only in test mode or explicit opt-in.
         """
         return (
-            os.environ.get("KINETIC_TEST_MODE") == "1"
+            is_test_mode()
             or os.environ.get("EXULTIA_ALLOW_CUSTOM_PUBKEY") == "1"
         )
 
@@ -529,15 +530,15 @@ class ProvenanceVerifier:
             norm_exp = explicit_pubkey_hex.strip().lower()
             if not re.fullmatch(r"[0-9a-f]{64}", norm_exp):
                 return ([], "Invalid Ed25519 provenance public key configuration")
-            return ([norm_exp], None)
-
-        env_pk = (os.environ.get("EXULTIA_PROVENANCE_PUBKEY") or "").strip().lower()
-        if cls.allows_custom_pubkey() and env_pk:
-            if not re.fullmatch(r"[0-9a-f]{64}", env_pk):
-                return ([], "Invalid Ed25519 provenance public key configuration")
-            keys = [env_pk]
+            keys = [norm_exp]
         else:
-            keys = [cls.DEFAULT_ED25519_PUBKEY_HEX]
+            env_pk = (os.environ.get("EXULTIA_PROVENANCE_PUBKEY") or "").strip().lower()
+            if cls.allows_custom_pubkey() and env_pk:
+                if not re.fullmatch(r"[0-9a-f]{64}", env_pk):
+                    return ([], "Invalid Ed25519 provenance public key configuration")
+                keys = [env_pk]
+            else:
+                keys = [cls.DEFAULT_ED25519_PUBKEY_HEX]
 
         now_dt = datetime.now(timezone.utc)
         for d in delegated_snap:

@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from .engine import KineticEngine
+from .runtime_env import is_test_mode
 
 
 class KineticWebhookListener:
@@ -58,14 +59,14 @@ class KineticWebhookListener:
                     f"Refusing plaintext HTTP webhook listener on non-loopback address '{host}' without TLS "
                     "(configure ssl_certfile/ssl_keyfile or bind 127.0.0.1)"
                 )
-            if os.environ.get("KINETIC_TEST_MODE") != "1":
+            if not is_test_mode():
                 ent_ok, _ent_meta, ent_msg = self.engine.verify_commercial_entitlement(require_fleet_tier=True)
                 if not ent_ok:
                     raise PermissionError(
                         f"[Exultia License Gate] Remote non-loopback webhook orchestration on '{host}' requires commercial fleet entitlement: {ent_msg}"
                     )
         self.explicit_unauthenticated_test = (
-            secret is None and os.environ.get("KINETIC_TEST_MODE") == "1"
+            secret is None and is_test_mode()
         )
         resolved_secret = (
             secret
@@ -234,7 +235,7 @@ class KineticWebhookListener:
                     secondary_feed=trusted_secondary_feed,
                     pre_patch_hook=trusted_pre_hook,
                     post_patch_hook=trusted_post_hook,
-                    simulated_metrics=payload.get("simulated_metrics") if os.environ.get("KINETIC_TEST_MODE") == "1" else None,
+                    simulated_metrics=payload.get("simulated_metrics") if is_test_mode() else None,
                     dry_run=dry_run,
                 )
             elif mode == "vendor-native":

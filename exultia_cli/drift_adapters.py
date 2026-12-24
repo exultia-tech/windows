@@ -361,7 +361,7 @@ class PlatformAdapter:
         """Returns (live_val, persistent_val, eff_key)."""
         eff_key, _ = self.translate_sysctl(key, "")
         persistent_val: Optional[str] = None
-        conf_paths = [self.sysctl_conf_path, "/etc/sysctl.d/99-exultia-drift.conf", "/etc/sysctl.conf"]
+        conf_paths = [self.sysctl_conf_path, "/etc/sysctl.d/99-zz-exultia-drift.conf", "/etc/sysctl.d/99-exultia-drift.conf", "/etc/sysctl.conf"]
         seen_paths: List[str] = []
         for cp in conf_paths:
             if cp not in seen_paths:
@@ -453,6 +453,8 @@ class PlatformAdapter:
         return (False, f"Service reload failed for {active}: {err}")
 
     def start_and_enable_service(self, candidates: Tuple[str, ...] | List[str]) -> Tuple[bool, str]:
+        if self.os_family == "windows":
+            return (False, f"UNSUPPORTED_ON_WINDOWS: manual service start required for {list(candidates)}")
         if not self.is_live_posix:
             return (True, "Skipped service enable in custom_root/offline mode")
         for svc in candidates:

@@ -44,6 +44,7 @@ from .runtime_env import (
     clean_host_env,
     configure_network_runtime,
     get_network_runtime_status,
+    is_test_mode,
     mask_proxy_url,
     open_url,
     resolve_host_binary,
@@ -138,10 +139,10 @@ def _is_custom_remote_http_url(url: str) -> bool:
     if not host:
         return True
     if host in ("localhost", "127.0.0.1", "::1"):
-        return False
+        return not is_test_mode()
     try:
         if ipaddress.ip_address(host).is_loopback:
-            return False
+            return not is_test_mode()
     except ValueError:
         pass
     if host == "exultia.tech" or host.endswith(".exultia.tech"):
@@ -1020,7 +1021,7 @@ webhook_secret =
                             os.chmod(bin_p, 0o700)
                         except Exception:
                             pass
-        elif self._is_privileged_windows() and os.environ.get("KINETIC_TEST_MODE") != "1":
+        elif self._is_privileged_windows() and not is_test_mode():
             resolved_base = self.base_dir.resolve()
             tmp_root = Path(tempfile.gettempdir()).resolve()
             is_ephemeral_tmp = os.path.normcase(str(resolved_base)).startswith(os.path.normcase(str(tmp_root)))
@@ -1094,7 +1095,7 @@ webhook_secret =
         is_root_posix = (os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() == 0)
         is_win_priv = self._is_privileged_windows()
         is_priv_host = is_root_posix or is_win_priv
-        is_test_mode = os.environ.get("KINETIC_TEST_MODE") == "1"
+        in_test_mode = is_test_mode()
         explicit_supplied = bool(explicit_path and explicit_path.strip())
         candidates: List[Path] = []
         if explicit_supplied:
@@ -1133,11 +1134,11 @@ webhook_secret =
         for c in candidates:
             try:
                 if c.is_symlink():
-                    if explicit_supplied and is_priv_host and not is_test_mode:
+                    if explicit_supplied and is_priv_host and not in_test_mode:
                         raise PermissionError(f"Refusing symlink config path while elevated: {c}")
                     continue
                 if c.exists() and c.is_file():
-                    if is_root_posix and not is_test_mode:
+                    if is_root_posix and not in_test_mode:
                         st = c.stat()
                         p_st = c.parent.stat()
                         # Enforce uid=0 and non-group/world-writable on config AND parent directory even for --config / EXULTIA_CONFIG (H2)
@@ -1150,7 +1151,7 @@ webhook_secret =
                                 f"[Kinetic Security] Skipping {c}: must be owned by root (uid=0) and not group/world-writable.\n"
                             )
                             continue
-                    elif is_win_priv and not is_test_mode:
+                    elif is_win_priv and not in_test_mode:
                         tmp_root = os.path.normcase(str(Path(tempfile.gettempdir()).resolve()))
                         cand_dir_norm = os.path.normcase(str(c.resolve().parent))
                         if not cand_dir_norm.startswith(tmp_root):
@@ -1420,6 +1421,8 @@ webhook_secret =
             "update_channel": "update_channel",
             "update_mirror_urls": "update_mirror_urls",
             "update_mirror_url": "update_mirror_urls",
+            "strict_airgap_metadata": "strict_airgap_metadata",
+            "strict_feed_metadata": "strict_airgap_metadata",
         }
         for src_k, dst_k in str_map.items():
             if src_k in raw_kv:
@@ -1862,7 +1865,7 @@ webhook_secret =
             return (True, meta, "Verified offline Ed25519 Exultia license key.")
 
         if not require_fleet_tier and tok and re.fullmatch(r"exultia_pat_[A-Za-z0-9._-]{16,}", tok):
-            return (True, meta, "Authenticated Exultia operator token configured (online server-verified).")
+            return (False, {**meta, "commercialEntitled": False}, "Exultia operator token configured locally (unverified offline; live server verification required).")
 
         if (
             meta.get("verificationStatus") == "server_watermark_ed25519_verified"
@@ -1875,7 +1878,7 @@ webhook_secret =
             re.fullmatch(r"ex_free_[0-9a-fA-F]{16,}", tok)
             or re.fullmatch(r"ex_ent_[0-9a-fA-F]{16,}", tok)
         ):
-            return (True, meta, "Community/API ID configured (unverified offline for fleet tier).")
+            return (False, {**meta, "commercialEntitled": False}, "Community/API ID configured locally (unverified offline).")
 
         return (
             False,
@@ -2069,7 +2072,7 @@ webhook_secret =
                 "appliedAt": rec.applied_at,
                 "provenance": {
                     "feedSource": rec.feed_source,
-                    "observedOnEndpoint": True,
+                    "observedOnEndpoint": rec.status != "staged",
                 },
             }
             if rec.status != "staged":
@@ -2221,6 +2224,7 @@ webhook_secret =
                 "secondaryFeedsConfigured": policy.secondary_feeds,
                 "evidenceStateCounts": state_counts,
                 "observedHostState": observed_host,
+                "auditLogTruncated": len(audits) >= 500,
                 "rollbackBenchmarksByClass": rollback_benchmarks,
                 "attestationSummary": {
                     "eventlogEntries": int(ev_chain.get("entries") or 0),
@@ -3288,7 +3292,7 @@ webhook_secret =
         if (
             is_linux_os
             and (rule_id == "EXPR-KERNEL-VENDOR-PACKAGE-UPGRADE" or short_tech == "kernel")
-            and os.environ.get("KINETIC_TEST_MODE") != "1"
+            and not is_test_mode()
             and title_str
         ):
             _fl_m = re.search(r"linux\s+kernel\s*\(([^)]+)\)", title_str, re.IGNORECASE)
@@ -3328,7 +3332,7 @@ webhook_secret =
         if is_win_os:
             is_live_win_host = (
                 platform.system() == "Windows"
-                and os.environ.get("KINETIC_TEST_MODE") != "1"
+                and not is_test_mode()
                 and not os.environ.get("EXULTIA_SHIM_PATH")
             )
             if rule_id.startswith("EXPR-WINDOWS-"):
@@ -3353,7 +3357,7 @@ webhook_secret =
 
         is_live_posix_host = (
             platform.system() != "Windows"
-            and os.environ.get("KINETIC_TEST_MODE") != "1"
+            and not is_test_mode()
             and not os.environ.get("EXULTIA_SHIM_PATH")
             and self._is_same_linux_distro_family(eff_os, self.detect_host_os())
         )
@@ -3534,7 +3538,7 @@ webhook_secret =
         if override_os and override_os.strip():
             return override_os.strip().lower()
         cached = getattr(self, "_cached_host_os", None)
-        if cached and os.environ.get("KINETIC_TEST_MODE") != "1" and not os.environ.get("EXULTIA_SHIM_PATH"):
+        if cached and not is_test_mode() and not os.environ.get("EXULTIA_SHIM_PATH"):
             return cached
 
         os_release = Path("/etc/os-release")
@@ -3581,7 +3585,7 @@ webhook_secret =
                 detected = "windows-server" if "server" in rel_low else "windows"
             else:
                 detected = "ubuntu"
-        if os.environ.get("KINETIC_TEST_MODE") != "1" and not os.environ.get("EXULTIA_SHIM_PATH"):
+        if not is_test_mode() and not os.environ.get("EXULTIA_SHIM_PATH"):
             self._cached_host_os = detected
         return detected
 
@@ -4109,7 +4113,7 @@ webhook_secret =
         out_cmd = cmd.strip()
         if (
             platform.system() == "Linux"
-            and os.environ.get("KINETIC_TEST_MODE") != "1"
+            and not is_test_mode()
             and not os.environ.get("EXULTIA_SHIM_PATH")
             and shutil.which("dnf") is None
             and shutil.which("yum") is not None
@@ -4377,14 +4381,14 @@ webhook_secret =
 
         is_live_linux_host = (
             platform.system() == "Linux"
-            and os.environ.get("KINETIC_TEST_MODE") != "1"
+            and not is_test_mode()
             and not os.environ.get("EXULTIA_SHIM_PATH")
             and str(stage_root) == str(self.staging_dir)
             and self._is_same_linux_distro_family(target_os, self.detect_host_os())
         )
         is_live_win_host = (
             platform.system() == "Windows"
-            and os.environ.get("KINETIC_TEST_MODE") != "1"
+            and not is_test_mode()
             and not os.environ.get("EXULTIA_SHIM_PATH")
             and target_os.startswith("win")
         )
@@ -4656,7 +4660,7 @@ webhook_secret =
         apk_distros = ("alpine", "wolfi")
         safe_pkg = shlex.quote(pkg_name.strip()) if pkg_name else "unknown"
         is_test_or_shim = (
-            os.environ.get("KINETIC_TEST_MODE") == "1"
+            is_test_mode()
             or bool(os.environ.get("EXULTIA_SHIM_PATH"))
         )
 
@@ -4704,7 +4708,7 @@ webhook_secret =
             return False
         if (
             platform.system() != "Windows"
-            and os.environ.get("KINETIC_TEST_MODE") != "1"
+            and not is_test_mode()
             and not os.environ.get("EXULTIA_SHIM_PATH")
             and self._is_same_linux_distro_family(target_os, self.detect_host_os())
         ):
@@ -4767,7 +4771,19 @@ webhook_secret =
         print(f"  > {cmd}")
 
         cross_os_on_win = platform.system() == "Windows" and target_os not in ("windows", "windows-server")
-        sim_mode = dry_run or cross_os_on_win or os.environ.get("KINETIC_TEST_MODE") == "1"
+        if dry_run:
+            return {
+                "target_os": target_os,
+                "package_manager": profile["package_manager"],
+                "mode": mode_label,
+                "command": cmd,
+                "status": "dry_run_preview",
+                "exit_code": None,
+                "duration_ms": 0.0,
+                "output_snippet": "[DRY-RUN] Preview only; zero packages modified.",
+                "updates_applied_count": 0,
+            }
+        sim_mode = cross_os_on_win or is_test_mode()
         is_debian_apt = profile.get("family") in ("debian-apt", "debian", "ubuntu")
         apt_conf_path: Optional[Path] = None
         extra_env: Optional[Dict[str, str]] = None
@@ -5005,7 +5021,7 @@ webhook_secret =
             all_records = list(os_records) if dry_run else self.get_staged_patches(str(stage_root))
             is_live_linux_host = (
                 platform.system() == "Linux"
-                and os.environ.get("KINETIC_TEST_MODE") != "1"
+                and not is_test_mode()
                 and not os.environ.get("EXULTIA_SHIM_PATH")
                 and str(stage_root) == str(self.staging_dir)
                 and self._is_same_linux_distro_family(target_os, self.detect_host_os())
@@ -5054,7 +5070,7 @@ webhook_secret =
             step3_eol_repo_broken = False
             win_installed_kbs: Set[str] = (
                 {str(x).upper() for x in (self.probe_host_inventory().get("installed_kbs") or set())}
-                if (platform.system() == "Windows" and os.environ.get("KINETIC_TEST_MODE") != "1" and not os.environ.get("EXULTIA_SHIM_PATH"))
+                if (platform.system() == "Windows" and not is_test_mode() and not os.environ.get("EXULTIA_SHIM_PATH"))
                 else set()
             )
             installed_pkg_set: Set[str] = (
@@ -5123,7 +5139,7 @@ webhook_secret =
                 if (
                     not dry_run
                     and platform.system() == "Windows"
-                    and os.environ.get("KINETIC_TEST_MODE") != "1"
+                    and not is_test_mode()
                     and rec.status == "applied"
                     and rec.evidence_state == "REMEDIATION_APPLIED"
                     and not has_verified_kb
@@ -5290,7 +5306,7 @@ webhook_secret =
                                 v_code, v_out = self.execute_shell(rec.verification_command, dry_run=False)
                                 step3_ver_cache[ver_norm] = (v_code, v_out)
                         is_win_patch = rec.os_distro in ("windows", "windows-server") or "powershell" in rec.upgrade_command.lower() or "wusa" in rec.upgrade_command.lower()
-                        win_sim_bypass = platform.system() == "Windows" and os.environ.get("KINETIC_TEST_MODE") == "1"
+                        win_sim_bypass = platform.system() == "Windows" and is_test_mode()
                         if (code == 0 and v_code == 0) or win_sim_bypass:
                             rec.status = "applied"
                             m_st_step2 = _matched_step2_states_for(rec)
@@ -5392,7 +5408,7 @@ webhook_secret =
                         if code == 0 and rec.verification_command and rec.verification_command != "true":
                             v_code, v_out = self.execute_shell(rec.verification_command, dry_run=False)
                         is_win_patch = rec.os_distro in ("windows", "windows-server") or "powershell" in rec.upgrade_command.lower() or "wusa" in rec.upgrade_command.lower()
-                        win_sim_bypass = platform.system() == "Windows" and os.environ.get("KINETIC_TEST_MODE") == "1"
+                        win_sim_bypass = platform.system() == "Windows" and is_test_mode()
                         if (code == 0 and v_code == 0) or win_sim_bypass:
                             rec.status = "applied_reboot_scheduled"
                             rec.evidence_state = "PENDING_REBOOT"
@@ -5449,7 +5465,7 @@ webhook_secret =
                 else:
                     reboot_cmd = "shutdown -r +1 'Exultia Kinetic off-peak disruptive patch maintenance reboot'"
                 print(f"[Kinetic Patch Manager] Scheduling controlled off-peak host reboot: `{reboot_cmd}`")
-                if dry_run or os.environ.get("KINETIC_TEST_MODE") == "1":
+                if dry_run or is_test_mode():
                     self.execute_shell(reboot_cmd, dry_run=True)
                 else:
                     r_code, _ = self.execute_shell(reboot_cmd, dry_run=False)
@@ -5548,7 +5564,7 @@ webhook_secret =
 
         if custom_root:
             root_path = Path(custom_root)
-        elif platform.system() == "Windows" or os.environ.get("KINETIC_TEST_MODE") == "1" or (hasattr(os, "geteuid") and os.geteuid() != 0):
+        elif platform.system() == "Windows" or is_test_mode() or (hasattr(os, "geteuid") and os.geteuid() != 0):
             root_path = self.config_dir / "scheduler"
         else:
             root_path = Path("/")
@@ -5556,8 +5572,9 @@ webhook_secret =
         systemd_dir = root_path / "etc" / "systemd" / "system" if root_path != self.config_dir / "scheduler" else root_path / "systemd"
         cron_dir = root_path / "etc" / "cron.d" if root_path != self.config_dir / "scheduler" else root_path / "cron.d"
 
-        systemd_dir.mkdir(parents=True, exist_ok=True)
-        cron_dir.mkdir(parents=True, exist_ok=True)
+        if not dry_run:
+            systemd_dir.mkdir(parents=True, exist_ok=True)
+            cron_dir.mkdir(parents=True, exist_ok=True)
 
         first_win = win_segments[0].split()[-1]
         win_start_raw = first_win.split("-")[0].strip() if "-" in first_win else "02:00"
@@ -5613,28 +5630,30 @@ webhook_secret =
         if norm_mode in ("auto", "systemd", "both"):
             svc_file = systemd_dir / "exultia-patch.service"
             tmr_file = systemd_dir / "exultia-patch.timer"
-            svc_file.write_text(service_content, encoding="utf-8")
-            tmr_file.write_text(timer_content, encoding="utf-8")
-            try:
-                os.chmod(svc_file, 0o600)
-                os.chmod(tmr_file, 0o600)
-            except Exception:
-                pass
+            if not dry_run:
+                svc_file.write_text(service_content, encoding="utf-8")
+                tmr_file.write_text(timer_content, encoding="utf-8")
+                try:
+                    os.chmod(svc_file, 0o600)
+                    os.chmod(tmr_file, 0o600)
+                except Exception:
+                    pass
+                if root_path == Path("/"):
+                    self.execute_shell("systemctl daemon-reload && systemctl enable --now exultia-patch.timer || true", dry_run=False)
             installed_files.extend([str(svc_file), str(tmr_file)])
-            if root_path == Path("/") and not dry_run:
-                self.execute_shell("systemctl daemon-reload && systemctl enable --now exultia-patch.timer || true", dry_run=dry_run)
 
         if norm_mode in ("auto", "cron", "crontab", "both"):
             cron_file = cron_dir / "exultia-patch"
-            cron_file.write_text(cron_content, encoding="utf-8")
-            try:
-                os.chmod(cron_file, 0o600)
-            except Exception:
-                pass
+            if not dry_run:
+                cron_file.write_text(cron_content, encoding="utf-8")
+                try:
+                    os.chmod(cron_file, 0o600)
+                except Exception:
+                    pass
             installed_files.append(str(cron_file))
 
         schtasks_file = root_path / "exultia-patch-task.ps1"
-        if norm_mode in ("auto", "schtasks", "both") or target_os.startswith("win"):
+        if norm_mode == "schtasks" or target_os.startswith("win"):
             schtasks_content = (
                 "# Exultia Windows Server Scheduled Task Cadence Installer (SYSTEM / Admin Isolated)\n"
                 "$TaskName = 'ExultiaPatchDaemon'\n"
@@ -5643,25 +5662,27 @@ webhook_secret =
                 f"$Cmd = 'C:\\ProgramData\\exultia\\bin\\exultia.exe daemon --once --os={target_os} --non-reboot --vendor-native{disruptive_flag} --window=\"{deferred_window}\"'\n"
                 "schtasks.exe /Create /TN $TaskName /TR $Cmd /SC HOURLY /RU SYSTEM /RL HIGHEST /F\n"
             )
-            schtasks_file.parent.mkdir(parents=True, exist_ok=True)
-            schtasks_file.write_text(schtasks_content, encoding="utf-8")
+            if not dry_run:
+                schtasks_file.parent.mkdir(parents=True, exist_ok=True)
+                schtasks_file.write_text(schtasks_content, encoding="utf-8")
             installed_files.append(str(schtasks_file))
 
         vendor_timer_cmd = profile.get("enable_native_autoupdate_cmd", "")
-        if enable_vendor_native_timer and vendor_timer_cmd:
-            self.execute_shell(vendor_timer_cmd, dry_run=True if root_path != Path("/") else dry_run)
+        if not dry_run and enable_vendor_native_timer and vendor_timer_cmd:
+            self.execute_shell(vendor_timer_cmd, dry_run=True if root_path != Path("/") else False)
 
-        policy = self.get_patch_policy()
-        policy.scheduler_mode = norm_mode
-        policy.cron_expression = norm_cron
-        self.save_patch_policy(policy)
+        if not dry_run:
+            policy = self.get_patch_policy()
+            policy.scheduler_mode = norm_mode
+            policy.cron_expression = norm_cron
+            self.save_patch_policy(policy)
 
-        self.log_audit(
-            "CONFIGURE_SCHEDULER",
-            f"SCHED-{norm_mode.upper()}",
-            "SUCCESS",
-            f"Configured {norm_mode} scheduler ({len(installed_files)} unit/cron files); deferred_window={deferred_window}",
-        )
+            self.log_audit(
+                "CONFIGURE_SCHEDULER",
+                f"SCHED-{norm_mode.upper()}",
+                "SUCCESS",
+                f"Configured {norm_mode} scheduler ({len(installed_files)} unit/cron files); deferred_window={deferred_window}",
+            )
 
         return {
             "mode": norm_mode,
@@ -5746,12 +5767,15 @@ webhook_secret =
             except Exception:
                 pass
         else:
+            load_read_ok = False
+            mem_read_ok = False
             if hasattr(os, "getloadavg"):
                 try:
                     load_1m = float(os.getloadavg()[0])
+                    load_read_ok = True
                     metrics_source = "procfs_getloadavg"
                 except Exception:
-                    load_1m = 0.15
+                    load_1m = None  # type: ignore[assignment]
             if Path("/proc/meminfo").exists():
                 try:
                     mem_text = Path("/proc/meminfo").read_text(encoding="utf-8")
@@ -5764,24 +5788,33 @@ webhook_secret =
                             avail_kb = int(line.split()[1])
                     if total_kb > 0:
                         avail_mem_pct = round((avail_kb / total_kb) * 100.0, 2)
+                        mem_read_ok = True
                         metrics_source = "procfs_getloadavg"
                 except Exception:
-                    pass
+                    avail_mem_pct = None  # type: ignore[assignment]
+            else:
+                avail_mem_pct = None  # type: ignore[assignment]
+            if not load_read_ok or not mem_read_ok:
+                metrics_source = "unassessable"
 
-        load_ratio = round(load_1m / max(1, cpu_count), 3)
-        ready = (
-            load_ratio <= max_load_per_cpu
-            and avail_mem_pct >= min_avail_mem_pct
-            and ha_cluster_state in ("ready", "healthy", "standby", "draining_supported", "local_only")
-        )
-
-        reasons = []
-        if load_ratio > max_load_per_cpu:
-            reasons.append(f"CPU load ratio {load_ratio} exceeds threshold {max_load_per_cpu}")
-        if avail_mem_pct < min_avail_mem_pct:
-            reasons.append(f"Available memory {avail_mem_pct}% below minimum {min_avail_mem_pct}%")
-        if ha_cluster_state not in ("ready", "healthy", "standby", "draining_supported", "local_only"):
-            reasons.append(f"HA cluster state '{ha_cluster_state}' not ready for drain")
+        if load_1m is None or avail_mem_pct is None:
+            load_ratio = None
+            ready = False
+            reasons = ["Unable to read host CPU load or memory telemetry from /proc (fail-closed)"]
+        else:
+            load_ratio = round(load_1m / max(1, cpu_count), 3)
+            ready = (
+                load_ratio <= max_load_per_cpu
+                and avail_mem_pct >= min_avail_mem_pct
+                and ha_cluster_state in ("ready", "healthy", "standby", "draining_supported", "local_only")
+            )
+            reasons = []
+            if load_ratio > max_load_per_cpu:
+                reasons.append(f"CPU load ratio {load_ratio} exceeds threshold {max_load_per_cpu}")
+            if avail_mem_pct < min_avail_mem_pct:
+                reasons.append(f"Available memory {avail_mem_pct}% below minimum {min_avail_mem_pct}%")
+            if ha_cluster_state not in ("ready", "healthy", "standby", "draining_supported", "local_only"):
+                reasons.append(f"HA cluster state '{ha_cluster_state}' not ready for drain")
 
         return {
             "ready_to_patch": ready,
@@ -5888,7 +5921,7 @@ webhook_secret =
                 drained = True
 
             if drain_grace_seconds > 0 and not dry_run:
-                grace_cap = 5 if os.environ.get("KINETIC_TEST_MODE") == "1" else 300
+                grace_cap = 5 if is_test_mode() else 300
                 time.sleep(min(int(drain_grace_seconds), grace_cap))
 
             vendor_summary = self.execute_vendor_native_updates(
@@ -6268,7 +6301,7 @@ webhook_secret =
         secondary_patches: List[KineticPatch] = []
         live_inv = self.probe_host_inventory() if (
             platform.system() != "Windows"
-            and os.environ.get("KINETIC_TEST_MODE") != "1"
+            and not is_test_mode()
             and not os.environ.get("EXULTIA_SHIM_PATH")
         ) else None
 
@@ -6326,6 +6359,8 @@ webhook_secret =
                         ProvenanceVerifier.verify_and_apply_key_delegation(
                             raw_payload,
                             state_path=self.config_dir / "trusted_keys.json",
+                            persist=False,
+                            apply_global=False,
                         )
                     require_strict_meta = bool(
                         (getattr(self, "sideloaded_preferences", None) or {}).get("strict_airgap_metadata")
@@ -6432,7 +6467,7 @@ webhook_secret =
                 host = (urllib.parse.urlparse(str(feed_url or "")).hostname or "").lower()
             except Exception:
                 host = ""
-            if host in ("exultia.tech", "www.exultia.tech", "api.exultia.tech") and os.environ.get("KINETIC_TEST_MODE") != "1":
+            if host in ("exultia.tech", "www.exultia.tech", "api.exultia.tech") and not is_test_mode():
                 urls.append("https://mirror.exultia.tech")
 
         return (raw_mode, urls)
@@ -6661,7 +6696,7 @@ webhook_secret =
         used_local_primary = False
         live_inv = self.probe_host_inventory() if (
             platform.system() != "Windows"
-            and os.environ.get("KINETIC_TEST_MODE") != "1"
+            and not is_test_mode()
             and not os.environ.get("EXULTIA_SHIM_PATH")
         ) else None
 
@@ -6819,6 +6854,8 @@ webhook_secret =
                         )
                         has_key_delegation = isinstance(payload, dict) and isinstance(payload.get("keyDelegation"), dict)
                         if has_key_delegation:
+                            _prev_del = dict(ProvenanceVerifier._delegated_keys)
+                            _prev_rev = set(ProvenanceVerifier._revoked_key_ids)
                             kd_pre_ok, kd_pre_msg = ProvenanceVerifier.verify_and_apply_key_delegation(
                                 payload,
                                 state_path=self.config_dir / "trusted_keys.json",
@@ -6826,29 +6863,29 @@ webhook_secret =
                                 apply_global=True,
                             )
                             if not kd_pre_ok:
+                                ProvenanceVerifier._delegated_keys = _prev_del
+                                ProvenanceVerifier._revoked_key_ids = _prev_rev
                                 raise FeedIntegrityError(f"Feed keyDelegation verification failed: {kd_pre_msg}")
-                        if isinstance(payload, dict) and isinstance(payload.get("feedMetadata"), dict):
-                            m_ok, m_msg = ProvenanceVerifier.verify_feed_metadata(
-                                payload["feedMetadata"],
-                                state_path=self.config_dir / "feed_seq_vantage.json",
-                                allow_unkeyed=False,
-                                item_ids=[str((p or {}).get("id") or "") for p in raw_payload_patches if isinstance(p, dict)],
-                            )
-                            if not m_ok:
-                                raise FeedIntegrityError(f"Feed metadata verification failed: {m_msg}")
-                        elif not used_local_primary:
-                            _strict_fm = os.environ.get("EXULTIA_STRICT_FEED_METADATA") == "1"
-                            _has_seq = (self.config_dir / "feed_seq_vantage.json").is_file()
-                            _parsed_fu = urllib.parse.urlparse(str(full_url or ""))
-                            _is_official_dyn_api = (
-                                _parsed_fu.scheme.lower() == "https"
-                                and (_parsed_fu.hostname or "").lower() == "exultia.tech"
-                                and _parsed_fu.path.rstrip("/") in ("/api/patches/feed", "/api/demo/patches/feed")
-                            )
-                            _is_filtered = bool(cve_filter or tech_filter or bundle_id)
-                            if _strict_fm or _has_seq or not _is_official_dyn_api:
-                                if _strict_fm or not (_is_official_dyn_api and _is_filtered):
-                                    raise FeedIntegrityError("Missing required signed tuf-feed-v1 feedMetadata (anti-strip protection)")
+                        else:
+                            _prev_del = None
+                            _prev_rev = None
+                        try:
+                            if isinstance(payload, dict) and isinstance(payload.get("feedMetadata"), dict):
+                                m_ok, m_msg = ProvenanceVerifier.verify_feed_metadata(
+                                    payload["feedMetadata"],
+                                    state_path=self.config_dir / "feed_seq_vantage.json",
+                                    allow_unkeyed=False,
+                                    item_ids=[str((p or {}).get("id") or "") for p in raw_payload_patches if isinstance(p, dict)],
+                                )
+                                if not m_ok:
+                                    raise FeedIntegrityError(f"Feed metadata verification failed: {m_msg}")
+                            elif not used_local_primary:
+                                raise FeedIntegrityError("Missing required signed tuf-feed-v1 feedMetadata (anti-strip protection)")
+                        except Exception:
+                            if _prev_del is not None and _prev_rev is not None:
+                                ProvenanceVerifier._delegated_keys = _prev_del
+                                ProvenanceVerifier._revoked_key_ids = _prev_rev
+                            raise
                         if has_key_delegation:
                             kd_ok, kd_msg = ProvenanceVerifier.verify_and_apply_key_delegation(
                                 payload,
@@ -7179,12 +7216,13 @@ webhook_secret =
             "Your job is to return a single, safe, idempotent, POSIX /bin/sh-compatible repaired command that resolves the failure on the target OS "
             "while strictly preserving every <PATH_n>, <IP_n>, <HOST_n>, <USER_n> token in its exact place so the endpoint can detokenize them locally.\n\n"
             "Rules:\n"
-            "1. NEVER alter or remove <PATH_1>, <PATH_2>, <IP_1>, <HOST_1>, <USER_1> placeholders. If a file write redirects to <PATH_1>/file.conf, prepend \"mkdir -p <PATH_1> && \".\n"
-            "2. NEVER use Bash-only syntax (no [[ ]], no echo -e, no source, no &>). Use strict POSIX /bin/sh (printf \"%b\\n\", [ ], >/dev/null 2>&1).\n"
-            "3. If stderr indicates a missing binary (rc=127 or \"not found\"), use the full path from discovered_binaries (e.g. /usr/sbin/sshd, /sbin/sysctl, /usr/sbin/iptables) and ensure prerequisite directories like /run/sshd exist via mkdir -p.\n"
-            "4. If apt-get failed due to lock contention, interactive prompts, or an unavailable pinned version, strip the =version pin and include DEBIAN_FRONTEND=noninteractive, -o DPkg::Lock::Timeout=30, and -y.\n"
-            "5. NEVER output destructive commands (rm -rf /, mkfs, dd, curl|sh) and NEVER mention any AI model name in root_cause.\n"
-            "6. Return ONLY valid JSON matching the schema:\n"
+            "1. NEVER alter or remove <PATH_1>, <PATH_2>, <IP_1>, <HOST_1>, <USER_1> placeholders.\n"
+            "2. Emit ONLY a single allowlisted command with NO shell chaining (no &&, ;, |, subshells, redirects, or command substitutions).\n"
+            "3. NEVER use Bash-only syntax (no [[ ]], no echo -e, no source, no &>).\n"
+            "4. If stderr indicates a missing binary (rc=127 or \"not found\"), use the full path from discovered_binaries (e.g. /usr/sbin/sshd, /sbin/sysctl, /usr/sbin/iptables).\n"
+            "5. If apt-get failed due to an unavailable pinned version, strip the =version pin and include -y (avoid chained commands or unallowlisted flags).\n"
+            "6. NEVER output destructive commands (rm -rf /, mkfs, dd, curl|sh) and NEVER mention any AI model name in root_cause.\n"
+            "7. Return ONLY valid JSON matching the schema:\n"
             "{\n"
             "  \"repaired_command\": \"string\",\n"
             "  \"root_cause\": \"string (concise 1-sentence technical diagnosis without mentioning any AI model)\",\n"
@@ -8492,10 +8530,10 @@ webhook_secret =
             shutil.rmtree(bench_dir, ignore_errors=True)
 
         stats = compute_percentile_stats(latencies_ms)
-        self.record_rollback_metric("config_file", stats["median_ms"], matched_count == iters)
         return {
-            "rollback_class": "config_file",
+            "rollback_class": "synthetic_benchmark_temp_file",
             "methodology": "real_disk_temp_fsync_os_replace_plus_sha256_verify",
+            "syntheticRollbackBenchmark": True,
             "iterations": iters,
             "bitwise_matches": matched_count,
             "bitwise_match_percent": round((matched_count / iters) * 100.0, 2),
@@ -8704,10 +8742,9 @@ webhook_secret =
 
         # Gate 1: Semantic Validation & Cross-OS Applicability Gate (fail-closed)
         host_distro = self.detect_host_os()
-        is_test_mode = os.environ.get("KINETIC_TEST_MODE") == "1"
         sem_target_os = (
             host_distro
-            if (platform.system() != "Windows" and not is_test_mode)
+            if not is_test_mode()
             else (patch.affected_distros[0] if patch.affected_distros else host_distro)
         )
         sem_res = validate_patch_semantics(
@@ -8960,7 +8997,7 @@ webhook_secret =
         if dry_run:
             if not quiet:
                 print(f"[Kinetic] [DRY-RUN] Previewing {len(patch.hot_mitigation.commands)} mitigation command(s) (zero snapshot/host mutation)...")
-            if patch_primitives and not is_test_mode and not os.environ.get("EXULTIA_SHIM_PATH"):
+            if patch_primitives and not is_test_mode() and not os.environ.get("EXULTIA_SHIM_PATH"):
                 prim_res = _primitives.execute_primitives(
                     patch_primitives,
                     dry_run=True,
@@ -9003,7 +9040,7 @@ webhook_secret =
         prim_rollback_records: List[Dict[str, Any]] = []
         v_code, v_out = (0, "")
 
-        if patch_primitives and not is_test_mode and not os.environ.get("EXULTIA_SHIM_PATH"):
+        if patch_primitives and not is_test_mode() and not os.environ.get("EXULTIA_SHIM_PATH"):
             prim_res = _primitives.execute_primitives(
                 patch_primitives,
                 dry_run=False,
@@ -9161,7 +9198,7 @@ webhook_secret =
                     self.flush_batch_state(reload_from_disk=True)
                     snapshots = [s for s in self.get_snapshots() if s not in new_snapshots and s.snapshot_id not in {ns.snapshot_id for ns in new_snapshots}]
                 if code != 0:
-                    if platform.system() == "Windows" and not is_windows_native_patch and is_test_mode:
+                    if platform.system() == "Windows" and not is_windows_native_patch and is_test_mode():
                         if not quiet:
                             print(f"  [Notice] Non-POSIX platform test simulation: command recorded ({code})")
                     else:
@@ -9180,7 +9217,7 @@ webhook_secret =
         req_post_marker = command_declares_proof_marker(ver_cmd_str) if not used_typed_primitives else None
         post_marker_ok = True
         post_marker_gap: Optional[str] = None
-        if req_post_marker and not (platform.system() == "Windows" and is_test_mode and not is_windows_native_patch):
+        if req_post_marker and not (platform.system() == "Windows" and is_test_mode() and not is_windows_native_patch):
             last_post = getattr(self, "_last_shell_streams", None) or {}
             post_stdout = last_post.get("stdout", v_out) if last_post.get("cmd") == ver_cmd_str else v_out
             post_stderr = last_post.get("stderr", "") if last_post.get("cmd") == ver_cmd_str else ""
@@ -9193,9 +9230,9 @@ webhook_secret =
         if used_typed_primitives:
             verified = (v_code == 0)
         elif platform.system() == "Windows":
-            if is_windows_native_patch and os.environ.get("KINETIC_TEST_MODE") != "1":
+            if is_windows_native_patch and not is_test_mode():
                 verified = (v_code == 0) and post_marker_ok
-            elif is_test_mode and not is_windows_native_patch:
+            elif is_test_mode() and not is_windows_native_patch:
                 verified = True
             else:
                 verified = (v_code == 0) and post_marker_ok
@@ -9376,11 +9413,14 @@ webhook_secret =
                     rb_ok, _ = _primitives.rollback_primitives(rb_records)
                     if not rb_ok:
                         success = False
+                    else:
+                        prim_rb_file.unlink(missing_ok=True)
                     if rb_records:
                         prim_rb_handled = True
-                prim_rb_file.unlink(missing_ok=True)
+                else:
+                    prim_rb_file.unlink(missing_ok=True)
             except Exception:
-                pass
+                success = False
         executed_rb_cmds = set()
         rollback_unsupported = False
         for snap in target_snaps:
@@ -9391,9 +9431,16 @@ webhook_secret =
                     "requires distro package manager transaction rollback" in rb_low
                     or "requires distro package downgrade" in rb_low
                     or "requires distro transaction rollback" in rb_low
+                    or "restore previous" in rb_low
+                    or "irreversible_package_upgrade" in rb_low
+                    or bool(re.match(r"^\s*write-output\b", rb_low))
                     or (
                         getattr(snap, "rollback_class", "") == "package_transaction"
-                        and bool(re.match(r"^\s*(?:echo|printf|:|true)\b", rb_low))
+                        and bool(re.match(r"^\s*(?:echo|printf|:|true|write-output)\b", rb_low))
+                    )
+                    or (
+                        bool(re.match(r"^\s*echo\b", rb_low))
+                        and (rb_low.endswith("; true") or rb_low.endswith("|| true") or "exit 2" in rb_low)
                     )
                 )
                 if is_noop_pkg_rb:
@@ -9414,7 +9461,7 @@ webhook_secret =
                         code, out = self.execute_shell(snap.rollback_command)
                     if invokes_xul and getattr(self, "_in_batch_tx", False):
                         self.flush_batch_state(reload_from_disk=False)
-                    if code != 0 and platform.system() != "Windows":
+                    if code != 0:
                         if not quiet:
                             print(f"[Kinetic] [FAIL] Rollback command returned {code}: {out}")
                         success = False
@@ -9565,10 +9612,12 @@ webhook_secret =
                         ordered_cves.append(s.cve_id)
                     grouped_by_cve[s.cve_id].append(s)
             total = len(ordered_cves)
+            succeeded_cves: Set[str] = set()
             for idx, cve in enumerate(ordered_cves, 1):
                 snaps_for_cve = list(reversed(grouped_by_cve[cve]))
                 if self.rollback_patch(cve_id=cve, _target_snaps=snaps_for_cve, _skip_save=True):
                     rolled += 1
+                    succeeded_cves.add(str(cve).upper())
                     self._batch_dirty_snaps += 1
                 if quiet_mode and not quiet_output and (idx % 500 == 0 or idx == total):
                     print(f"  [Rollback Progress] {idx}/{total} reverted...")
@@ -9580,10 +9629,11 @@ webhook_secret =
                     except Exception:
                         pass
             staged_recs = self.get_staged_patches()
-            if staged_recs:
+            if staged_recs and succeeded_cves:
                 changed_st = False
                 for sr in staged_recs:
-                    if sr.status in ("applied", "applied_reboot_scheduled"):
+                    sr_id = str(getattr(sr, "cve_id", "") or getattr(sr, "patch_id", "") or "").upper()
+                    if sr.status in ("applied", "applied_reboot_scheduled") and sr_id in succeeded_cves:
                         sr.status = "staged"
                         changed_st = True
                 if changed_st:
@@ -9643,7 +9693,7 @@ webhook_secret =
         host_os = self.detect_host_os(prefs.get("target_os"))
         live_inv = self.probe_host_inventory() if (
             platform.system() != "Windows"
-            and os.environ.get("KINETIC_TEST_MODE") != "1"
+            and not is_test_mode()
             and not os.environ.get("EXULTIA_SHIM_PATH")
         ) else None
 
@@ -9918,7 +9968,7 @@ webhook_secret =
                     if not getattr(self, "allow_synthetic_lab", False):
                         print(f"[Kinetic Upgrade] [SYNTHETIC_REJECTED] Refusing synthetic bundle {p.cve_id} in production mode.")
                         continue
-                if os.environ.get("KINETIC_TEST_MODE") != "1":
+                if not is_test_mode():
                     prov_ok, prov_msg = ProvenanceVerifier.verify_patch(p)
                     if not prov_ok:
                         print(f"[Kinetic Upgrade] [PROVENANCE_REJECTED] {p.cve_id}: {prov_msg}")
@@ -9969,7 +10019,7 @@ webhook_secret =
                 if (
                     platform.system() == "Linux"
                     and not dry_run
-                    and os.environ.get("KINETIC_TEST_MODE") != "1"
+                    and not is_test_mode()
                     and not os.environ.get("EXULTIA_SHIM_PATH")
                 ):
                     if not self._is_package_installed_on_host(target_os, pkg_name):
@@ -10021,7 +10071,7 @@ webhook_secret =
                 if code == 0 and ver_cmd and ver_cmd != "true":
                     v_code, v_out = self.execute_shell(ver_cmd, dry_run=dry_run)
                 is_win_patch = any("windows" in str(d).lower() for d in (p.affected_distros or [])) or "powershell" in upgrade_cmd.lower() or "wusa" in upgrade_cmd.lower()
-                win_sim_bypass = platform.system() == "Windows" and os.environ.get("KINETIC_TEST_MODE") == "1"
+                win_sim_bypass = platform.system() == "Windows" and is_test_mode()
                 if (code == 0 and v_code == 0) or dry_run or win_sim_bypass:
                     print(f"[Kinetic Upgrade] [PASS] Successfully applied & verified package upgrade for {pkg_name}")
                     success_count += 1

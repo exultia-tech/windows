@@ -905,6 +905,13 @@ def _exec_package_ensure_version(params: dict[str, Any], *, dry_run: bool) -> Pr
                 argv = ["apt-get", "-o", "DPkg::Lock::Timeout=30", "install", "--only-upgrade", "-y", *pending_upgrade]
             elif family == "rhel":
                 mgr = shutil.which("dnf") or "yum"
+                # Co-upgrade OpenSSL ABI consumers (openssh/curl) atomically so sshd never breaks with OpenSSL version mismatch
+                if any(str(p).strip().lower() in ("openssl", "openssl-libs", "openssl11-libs") for p in pending_upgrade):
+                    for codep in ("openssh", "openssh-server", "openssh-clients", "curl", "libcurl"):
+                        if codep not in pending_upgrade:
+                            chk_cd = _run_argv(["rpm", "-q", codep], timeout=10)
+                            if chk_cd.returncode == 0:
+                                pending_upgrade.append(codep)
                 if _LAST_DNF_META_TS > 0.0 and (now_mono - _LAST_DNF_META_TS) < _DNF_META_COOLDOWN_SEC:
                     argv = [mgr, "--setopt=metadata_expire=3600", "upgrade", "-y", *pending_upgrade]
                 else:
@@ -1612,7 +1619,9 @@ def _exec_service_reload(params: dict[str, Any], *, dry_run: bool) -> PrimitiveE
     reloaded: list[str] = []
     skipped_inactive: list[str] = []
     errors: list[str] = []
+    has_init = False
     if shutil.which("systemctl"):
+        has_init = True
         for svc in clean_services:
             chk = _run_argv(["systemctl", "is-active", "--quiet", svc], timeout=10)
             if chk.returncode != 0:
@@ -1624,6 +1633,7 @@ def _exec_service_reload(params: dict[str, Any], *, dry_run: bool) -> PrimitiveE
             else:
                 errors.append(f"{svc}: {(res.stderr or res.stdout or f'rc={res.returncode}').strip()[:160]}")
     elif shutil.which("rc-service"):
+        has_init = True
         for svc in clean_services:
             chk = _run_argv(["rc-service", svc, "status"], timeout=10)
             if chk.returncode != 0:
@@ -1635,6 +1645,7 @@ def _exec_service_reload(params: dict[str, Any], *, dry_run: bool) -> PrimitiveE
             else:
                 errors.append(f"{svc}: {(res.stderr or res.stdout or f'rc={res.returncode}').strip()[:160]}")
     elif shutil.which("service"):
+        has_init = True
         for svc in clean_services:
             chk = _run_argv(["service", svc, "status"], timeout=10)
             if chk.returncode != 0:
@@ -1653,6 +1664,15 @@ def _exec_service_reload(params: dict[str, Any], *, dry_run: bool) -> PrimitiveE
             summary=f"Service reload failed for active unit(s): {'; '.join(errors)}",
             verified=False,
             error="SERVICE_RELOAD_FAILED",
+        )
+
+    if not has_init:
+        return PrimitiveExecutionResult(
+            ok=True,
+            primitive_type="service.reload",
+            summary="No supported init system available; service reload skipped",
+            verified=False,
+            state_hint=None,
         )
 
     return PrimitiveExecutionResult(
@@ -3463,18 +3483,23 @@ def _exec_proxy_install_guard(
                 error=rel.error or "PROXY_RELOAD_FAILED",
             )
 
-    proxy_state_hint = (
-        "MITIGATED"
-        if (proxy_kind != "nginx" or inc_wired_count > 0)
-        else "REMEDIATION_APPLIED"
-    )
+    if proxy_kind == "nginx" and inc_wired_count == 0:
+        rollback_primitives(rollbacks)
+        return PrimitiveExecutionResult(
+            ok=False,
+            primitive_type="proxy.install_guard",
+            summary="No active nginx vhost/http include wired; refusing orphan guard",
+            verified=False,
+            error="NGINX_NO_INCLUDE_WIRED",
+        )
+
     return PrimitiveExecutionResult(
         ok=True,
         primitive_type="proxy.install_guard",
         summary=f"Installed {proxy_kind} {guard_type} guard ({', '.join(written_paths)})",
         verified=True,
         rollback_records=rollbacks,
-        state_hint=proxy_state_hint,
+        state_hint="MITIGATED",
     )
 
 
@@ -3517,6 +3542,8 @@ def rollback_primitives(rollback_records: list[dict[str, Any]]) -> tuple[bool, s
                         raise
                 elif not existed and target.exists():
                     target.unlink()
+                if "/etc/ssh/sshd_config.d/" in target.as_posix():
+                    _exec_service_reload({"services": ["sshd", "ssh"]}, dry_run=False)
             elif kind == "fenced_block":
                 target = Path(str(rec["path"]))
                 f_beg = str(rec.get("fence_begin") or "")
@@ -3673,16 +3700,19 @@ def rollback_primitives(rollback_records: list[dict[str, Any]]) -> tuple[bool, s
                     if post_v != v_str:
                         errors.append(f"os_package:downgrade_verify_mismatch:{p_str}:got={post_v}:expected={v_str}")
             elif kind == "sysctl":
-                key = str(rec["key"])
-                val = str(rec["prev_val"])
+                key = str(rec.get("key") or "").strip()
+                val = str(rec.get("prev_val") if rec.get("prev_val") is not None else "").strip()
                 sysctl_bin = shutil.which("sysctl")
-                if not SYSCTL_KEY_RE.match(key) or not SYSCTL_VAL_RE.match(val):
+                if not key or not val or not SYSCTL_KEY_RE.match(key) or not SYSCTL_VAL_RE.match(val):
                     errors.append(f"sysctl:rollback_invalid_spec:{key}")
+                elif platform.system() == "Linux" and not (Path("/proc/sys") / key.replace(".", "/")).exists():
+                    errors.append(f"sysctl:rollback_nonexistent_key:{key}")
                 elif not sysctl_bin:
                     errors.append(f"sysctl:rollback_unavailable:sysctl_missing:{key}")
                 else:
                     _rb_p = _run_argv([sysctl_bin, "-w", f"{key}={val}"], timeout=10)
-                    if _rb_p.returncode != 0:
+                    _out_low = ((_rb_p.stdout or "") + " " + (_rb_p.stderr or "")).lower()
+                    if _rb_p.returncode != 0 or "cannot stat" in _out_low or "no such file" in _out_low or "unknown key" in _out_low:
                         errors.append(f"sysctl:rollback_failed:{key}:rc={_rb_p.returncode}")
             elif kind == "nft_rule":
                 nft_bin = shutil.which("nft")

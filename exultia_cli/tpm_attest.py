@@ -84,8 +84,16 @@ def get_boot_id() -> str:
         if rc == 0 and out:
             return hashlib.sha256(out.encode("utf-8")).hexdigest()[:32]
     elif sys_name == "Windows":
+        ps_bin = resolve_host_binary("powershell")
+        if ps_bin:
+            rc, out, _ = _safe_run(
+                [ps_bin, "-NoProfile", "-Command", "try { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o') } catch { '' }"],
+                timeout=4,
+            )
+            if rc == 0 and out.strip():
+                return f"win-{hashlib.sha256(out.strip().encode('utf-8')).hexdigest()[:16]}"
         comp = os.environ.get("COMPUTERNAME") or platform.node() or "winhost"
-        return f"win-{hashlib.sha256(comp.encode('utf-8')).hexdigest()[:16]}"
+        return f"win-host-{hashlib.sha256(comp.encode('utf-8')).hexdigest()[:16]}"
 
     node_fallback = platform.node() or "unknown-host"
     return f"host-{hashlib.sha256(node_fallback.encode('utf-8')).hexdigest()[:16]}"
@@ -452,6 +460,7 @@ class HashChainedEventLog:
         prev_digest = GENESIS_CHAIN_DIGEST
         expected_seq = 1
         entries = 0
+        observed_at_anchor_seq: Optional[str] = None
         try:
             with open(self.log_path, "r", encoding="utf-8", errors="replace") as f:
                 for raw_line in f:
@@ -543,6 +552,8 @@ class HashChainedEventLog:
                         }
 
                     prev_digest = expected_chain
+                    if anchor_seq > 0 and seq == anchor_seq:
+                        observed_at_anchor_seq = prev_digest
                     expected_seq += 1
                     entries += 1
         except OSError as exc:
@@ -555,13 +566,14 @@ class HashChainedEventLog:
             }
 
         if anchor_seq > 0 and (
-            entries < anchor_seq or (entries == anchor_seq and anchor_digest and prev_digest != anchor_digest)
+            entries < anchor_seq
+            or (anchor_digest and observed_at_anchor_seq != anchor_digest)
         ):
             return {
                 "intact": False,
                 "entries": entries,
                 "chain_head": prev_digest,
-                "broken_at_seq": entries + 1,
+                "broken_at_seq": anchor_seq if entries >= anchor_seq else entries + 1,
                 "error": f"Eventlog truncated/rewritten (anchored at seq {anchor_seq}, found {entries})",
             }
 
@@ -757,6 +769,19 @@ def verify_host_attestation(
 
     if expected_nonce is not None and str(payload.get("nonce") or "") != str(expected_nonce):
         return False, {"verified": False, "error": "Attestation freshness nonce mismatch"}
+
+    if payload.get("trust_tier") == "hardware_tpm_pcr":
+        tpm_info = payload.get("tpm") or {}
+        pcr_val = str(tpm_info.get("pcr_sha256") or "").strip().lower()
+        if (
+            tpm_info.get("tpm_present") is not True
+            or not _HEX64_RE.fullmatch(pcr_val)
+            or pcr_val == ("0" * 64)
+        ):
+            return False, {"verified": False, "error": "hardware_tpm_pcr trust tier requires tpm_present=True and non-zero 64-hex pcr_sha256"}
+        q_doc = tpm_info.get("quote")
+        if q_doc is not None and (not isinstance(q_doc, dict) or q_doc.get("ok") is not True):
+            return False, {"verified": False, "error": "hardware_tpm_pcr quote block is present but not verified (ok!=True)"}
 
     ev_info = payload.get("eventlog") or {}
     if not ev_info.get("intact", False):

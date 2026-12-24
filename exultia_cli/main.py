@@ -481,7 +481,7 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[root_common],
         description=(
             "Exultia (shorthand: `xul`): Unified Autonomous Patching, Vantage Threat Feed Engine, "
-            "Praxis Remediation Compiler & SOX/PCI Drift Sentinel.\n\n"
+            "Exultia Unified Remediation Compiler & SOX/PCI Drift Sentinel.\n\n"
             "5 Core Commands:\n"
             "  xul run                     Run autonomous daemon (--once for single sync, --profile safe|standard|autonomous)\n"
             "  xul patch [ID]              Apply CVE/UVI/OS fix, patch host (--tech, --livepatch, --drift), or --export script\n"
@@ -556,7 +556,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # 2. Core Command: patch (plus hidden legacy aliases `upgrade` and `apply`)
     for cmd_name, default_feed, cmd_help in [
-        ("patch", "https://exultia.tech/api/patches/feed", "Apply a CVE/UVI/OS fix, remediate host (--profile, --tech, --livepatch, --drift), or --export Praxis scripts"),
+        ("patch", "https://exultia.tech/api/patches/feed", "Apply a CVE/UVI/OS fix, remediate host (--profile, --tech, --livepatch, --drift), or --export remediation scripts"),
         ("upgrade", "https://exultia.tech/api/patches/feed", None),
         ("apply", "https://exultia.tech/api/patches/feed", None),
     ]:
@@ -575,7 +575,7 @@ def build_parser() -> argparse.ArgumentParser:
             const="both",
             choices=["both", "posix", "ansible"],
             default=None,
-            help="Export Praxis remediation script/Ansible playbook ('posix', 'ansible', or 'both') instead of executing",
+            help="Export remediation script/Ansible playbook ('posix', 'ansible', or 'both') instead of executing",
         )
         p_parser.add_argument(
             "--drift", "--fix-drift",
@@ -1101,6 +1101,8 @@ def _apply_sideloaded_config_to_args(args: argparse.Namespace, argv: List[str], 
     if hasattr(args, "feed_url") and not _flag_present(argv, "--feed-url"):
         if prefs.get("vantage_feed_url"):
             args.feed_url = prefs["vantage_feed_url"]
+        elif prefs.get("api_endpoint"):
+            args.feed_url = prefs["api_endpoint"]
     if hasattr(args, "argent_feed_url") and not _flag_present(argv, "--argent-feed-url"):
         raw_arg_pref = str(prefs.get("argent_feed_url") or "").strip()
         if raw_arg_pref and "/api/argent" not in raw_arg_pref.lower():
@@ -1446,7 +1448,9 @@ def _cli_entry_impl(raw_argv: Optional[List[str]] = None):
             out_payload: Dict[str, Any] = {
                 "target_os": target_os or engine.detect_host_os(),
                 "attempted": total_to_apply,
-                "applied_verified": applied,
+                "applied_verified": 0 if args.dry_run else applied,
+                "would_apply_count": applied if args.dry_run else 0,
+                "validation_status": "DRY_RUN_PREVIEW" if args.dry_run else ("VERIFIED" if failed == 0 else "PARTIAL_OR_FAILED"),
                 "failed": failed,
                 "elapsed_seconds": elapsed_total_s,
                 "validation_status": "PASS" if failed == 0 and (not rem_summary or rem_summary["fixable_count"] == 0 or getattr(args, "patch_limit", None)) else "PARTIAL",
@@ -2026,9 +2030,10 @@ def _cli_entry_impl(raw_argv: Optional[List[str]] = None):
                 if engine.learned_heals_file.exists():
                     engine.learned_heals_file.unlink(missing_ok=True)
                 import shutil
-                shutil.rmtree(engine.base_dir / "ai-demo", ignore_errors=True)
-
-                demo_cmd_1 = "[[ -d /etc/ssh ]] && echo -e '# Exultia AI Hotfix\\nLoginGraceTime 0' > /var/lib/exultia/ai-demo/00-hotfix.conf && sshd -t"
+                demo_dir = engine.base_dir / "ai-demo"
+                shutil.rmtree(demo_dir, ignore_errors=True)
+                demo_conf = demo_dir / "00-hotfix.conf"
+                demo_cmd_1 = f"[[ -d /etc/ssh ]] && echo -e '# Exultia AI Hotfix\\nLoginGraceTime 0' > {demo_conf} && sshd -t"
                 print(f"\n[Stage 1] Executing broken command (Bashism `[[ ]]` + `echo -e` + custom path + bare `sshd` under /bin/sh):")
                 print(f"  > {demo_cmd_1}")
                 rc1, _ = engine.execute_shell(demo_cmd_1, dry_run=False, allow_self_heal=True)
@@ -2040,11 +2045,11 @@ def _cli_entry_impl(raw_argv: Optional[List[str]] = None):
                 rc2, _ = engine.execute_shell(demo_cmd_2, dry_run=False, allow_self_heal=True)
                 print(f"  => Stage 2 Final Result: {'PASS (rc=0)' if rc2 == 0 else f'FAIL (rc={rc2})'}")
 
-                shutil.rmtree(engine.base_dir / "ai-demo", ignore_errors=True)
                 print(f"\n[Stage 3] Re-running Stage 1 command to demonstrate <1ms Learned Fleet Memory hit:")
                 print(f"  > {demo_cmd_1}")
                 rc3, _ = engine.execute_shell(demo_cmd_1, dry_run=False, allow_self_heal=True)
                 print(f"  => Stage 3 Final Result: {'PASS (rc=0)' if rc3 == 0 else f'FAIL (rc={rc3})'}")
+                shutil.rmtree(demo_dir, ignore_errors=True)
                 print("======================================================================\n")
                 sys.exit(0 if (rc1 == 0 and rc2 == 0 and rc3 == 0) else 1)
 
@@ -2231,7 +2236,18 @@ def _cli_entry_impl(raw_argv: Optional[List[str]] = None):
             sys.exit(0 if ok else 1)
 
         if getattr(args, "extend_test", False):
-            engine.log_audit("ATTESTATION_CHECKPOINT", "SYSTEM", "VERIFIED", f"Attestation PCR[{getattr(args, 'pcr', DEFAULT_TPM_PCR_INDEX)}] checkpoint")
+            from .tpm_attest import HashChainedEventLog
+            pcr_idx = int(getattr(args, "pcr", DEFAULT_TPM_PCR_INDEX))
+            ev_rec = HashChainedEventLog(engine.base_dir).append_event(
+                "ATTESTATION_CHECKPOINT",
+                "SYSTEM",
+                "VERIFIED",
+                f"Attestation PCR[{pcr_idx}] checkpoint",
+                extend_tpm=True,
+                pcr_index=pcr_idx,
+            )
+            if not args.json:
+                print(f"[Exultia Attest] Appended event seq={ev_rec.get('seq')} tpm_extended={ev_rec.get('tpm_extended')} pcr={pcr_idx}")
 
         bundle = generate_host_attestation(
             state_dir=engine.base_dir,

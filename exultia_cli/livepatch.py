@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional
 
 from . import __version__
 from .models import SnapshotRecord
+from .runtime_env import is_test_mode
 
 
 OPEN_SOURCE_KERNEL_LIVEPATCHES: List[Dict[str, Any]] = [
@@ -28,20 +29,8 @@ OPEN_SOURCE_KERNEL_LIVEPATCHES: List[Dict[str, Any]] = [
         "target_object": "vmlinux",
         "target_symbol": "tcp_v4_syn_recv_sock",
         "module_name": "klp_cve_2026_98432",
-        "c_signature": "struct sock *klp_tcp_v4_syn_recv_sock(const struct sock *sk, struct sk_buff *skb, struct request_sock *req, struct dst_entry *dst, struct request_sock *req_unhash, bool *own_req)",
-        "c_patch_body": (
-            "    /* Reference template only: production CONFIG_LIVEPATCH modules MUST be built via kpatch-build\n"
-            "     * from the distro kernel source matching `uname -r` + upstream commit e3f33b0a1d89\n"
-            "     * (rcu_read_lock / inet_opt lifetime fix in tcp_v4_syn_recv_sock). Never load stub functions. */\n"
-            "    (void)sk;\n"
-            "    (void)skb;\n"
-            "    (void)req;\n"
-            "    (void)dst;\n"
-            "    (void)req_unhash;\n"
-            "    if (own_req)\n"
-            "        *own_req = false;\n"
-            "    return NULL;\n"
-        ),
+        "c_signature": "",
+        "c_patch_body": "",
         "ebpf_hook_type": "kprobe/tcp_v4_syn_recv_sock",
         "interim_mitigation": "nft raw prerouting ip hdrlength gt 5 tcp flags syn drop",
         "evidence_state_without_klp": "MITIGATED",
@@ -230,79 +219,20 @@ class KernelLivepatchEngine:
 
     def generate_klp_c_source(self, spec: Dict[str, Any]) -> str:
         """
-        Generates a complete, standards-compliant GPLv2 Linux kernel `CONFIG_LIVEPATCH`
-        C module source file (`<linux/livepatch.h>`) that replaces `target_symbol` in RAM
-        using `ftrace` + `klp_enable_patch()`.
+        Stub C kernel livepatch module synthesis is retired; returns an empty informational comment
+        pointing operators to vendor-signed CONFIG_LIVEPATCH / kpatch packages.
         """
-        obj_expr = "NULL" if spec["target_object"] == "vmlinux" else f"\"{spec['target_object']}\""
-        fn_name = f"klp_{spec['target_symbol']}"
         return (
-            "// SPDX-License-Identifier: GPL-2.0\n"
-            f"/*\n"
-            f" * Exultia Kinetic Open-Source Kernel Livepatch Module: {spec['livepatch_id']} ({spec['cve_id']})\n"
-            f" * Title: {spec['title']}\n"
-            f" * Target Kernel Symbol: {spec['target_symbol']} ({spec['target_object']})\n"
-            f" * Mechanism: Upstream Linux CONFIG_LIVEPATCH (ftrace + klp_enable_patch)\n"
-            f" */\n\n"
-            "#define pr_fmt(fmt) KBUILD_MODNAME \": \" fmt\n"
-            "#include <linux/module.h>\n"
-            "#include <linux/kernel.h>\n"
-            "#include <linux/livepatch.h>\n"
-            "#include <linux/errno.h>\n\n"
-            f"static {spec['c_signature']}\n"
-            "{\n"
-            f"{spec['c_patch_body']}"
-            "}\n\n"
-            "static struct klp_func funcs[] = {\n"
-            "    {\n"
-            f"        .old_name = \"{spec['target_symbol']}\",\n"
-            f"        .new_func = {fn_name},\n"
-            "    }, { }\n"
-            "};\n\n"
-            "static struct klp_object objs[] = {\n"
-            "    {\n"
-            f"        .name = {obj_expr},\n"
-            "        .funcs = funcs,\n"
-            "    }, { }\n"
-            "};\n\n"
-            "static struct klp_patch patch = {\n"
-            "    .mod = THIS_MODULE,\n"
-            "    .objs = objs,\n"
-            "};\n\n"
-            "static int livepatch_init(void)\n"
-            "{\n"
-            f"    pr_info(\"Exultia Livepatch: enabling in-memory hotpatch for {spec['cve_id']} ({spec['target_symbol']})\\n\");\n"
-            "    return klp_enable_patch(&patch);\n"
-            "}\n\n"
-            "static void livepatch_exit(void)\n"
-            "{\n"
-            f"    pr_info(\"Exultia Livepatch: unloaded in-memory hotpatch for {spec['cve_id']}\\n\");\n"
-            "}\n\n"
-            "module_init(livepatch_init);\n"
-            "module_exit(livepatch_exit);\n"
-            "MODULE_LICENSE(\"GPL\");\n"
-            "MODULE_INFO(livepatch, \"Y\");\n"
-            f"MODULE_DESCRIPTION(\"Exultia Open-Source Kernel Livepatch for {spec['cve_id']}\");\n"
+            f"// Retired stub: install vendor-signed CONFIG_LIVEPATCH / kpatch updates for {spec['cve_id']}.\n"
+            f"// Exultia applies interim runtime sysctl/netfilter guards and detects active /sys/kernel/livepatch entries.\n"
         )
 
     def generate_ebpf_core_source(self, spec: Dict[str, Any]) -> str:
         """
-        Generates a reference eBPF CO-RE (`fmod_ret` / `kprobe`) skeleton source file.
-        NOTE: Not automatically compiled or loaded by the daemon; operators may compile
-        this reference template separately with clang/bpftool against target vmlinux.h.
+        Stub eBPF CO-RE return-0 skeleton synthesis is retired.
         """
         return (
-            "// SPDX-License-Identifier: GPL-2.0\n"
-            f"/* Exultia eBPF CO-RE REFERENCE SKELETON (not auto-compiled/loaded): {spec['cve_id']} */\n"
-            "#include \"vmlinux.h\"\n"
-            "#include <bpf/bpf_helpers.h>\n"
-            "#include <bpf/bpf_tracing.h>\n\n"
-            f"SEC(\"{spec['ebpf_hook_type']}\")\n"
-            f"int BPF_PROG(exultia_guard_{spec['target_symbol']})\n"
-            "{\n"
-            "    return 0;\n"
-            "}\n\n"
-            "char LICENSE[] SEC(\"license\") = \"GPL\";\n"
+            f"// Retired stub: no auto-generated eBPF program is shipped or loaded for {spec['cve_id']}.\n"
         )
 
     def get_active_livepatches(self) -> List[Dict[str, Any]]:
@@ -341,7 +271,7 @@ class KernelLivepatchEngine:
         caps = self.probe_kernel_capabilities()
         if (
             platform.system() != "Linux"
-            and os.environ.get("KINETIC_TEST_MODE") != "1"
+            and not is_test_mode()
             and not (dry_run and custom_staging_dir)
         ):
             return {
@@ -417,7 +347,7 @@ class KernelLivepatchEngine:
             klp_c_path = bundle_dir / f"{mod_name}.c"
             makefile_path = bundle_dir / "Makefile"
             ebpf_c_path = bundle_dir / f"ebpf_{mod_name}.bpf.c"
-            materialize_klp_files = (not dry_run) or bool(custom_staging_dir)
+            materialize_klp_files = (not dry_run)
             if materialize_klp_files:
                 bundle_dir.mkdir(parents=True, exist_ok=True)
                 if os.name != "nt":
@@ -580,15 +510,19 @@ class KernelLivepatchEngine:
                     encoding="utf-8",
                 )
 
-            is_test_or_dry = dry_run or os.environ.get("KINETIC_TEST_MODE") == "1"
+            is_test_or_dry = dry_run or is_test_mode()
             if (
                 platform.system() != "Linux"
-                and os.environ.get("KINETIC_TEST_MODE") != "1"
+                and not is_test_mode()
                 and not (dry_run and custom_staging_dir)
             ):
                 print(
                     f"[Kinetic Kernel Livepatch] [NOT_APPLICABLE] Skipping Linux kernel guard {cve_id} on {platform.system()}."
                 )
+                continue
+
+            if dry_run:
+                print(f"[DRY-RUN] Would evaluate kernel runtime guard {spec['livepatch_id']} ({cve_id}) -> {spec['target_symbol']} (0 files written).")
                 continue
 
             print(
@@ -710,16 +644,16 @@ class KernelLivepatchEngine:
                     )
 
         active_list = list(active_map.values())
-        if (not dry_run) or bool(custom_staging_dir):
+        if not dry_run:
             self.save_active_livepatches(active_list)
-        any_verified_klp = any(r.get("livepatch_verified_in_sysfs") for r in active_list)
+        all_verified_klp = bool(active_list) and all(r.get("livepatch_verified_in_sysfs") for r in active_list)
 
         return {
             "mode": mode,
             "non_commercial_open_source": True,
-            "requires_reboot": not any_verified_klp,
-            "full_kernel_remediation_pending_reboot": not any_verified_klp,
-            "zero_reboot_guaranteed": any_verified_klp,
+            "requires_reboot": not all_verified_klp,
+            "full_kernel_remediation_pending_reboot": not all_verified_klp,
+            "zero_reboot_guaranteed": all_verified_klp,
             "livepatch_verified_count": sum(1 for r in active_list if r.get("livepatch_verified_in_sysfs")),
             "runtime_mitigated_count": sum(1 for r in active_list if r.get("evidence_state") == "MITIGATED"),
             "capabilities": caps,
@@ -773,7 +707,10 @@ class KernelLivepatchEngine:
                     " ",
                     unload_cmd,
                 )
-            self.engine.execute_shell(unload_cmd, dry_run=False)
+            rb_rc, rb_out = self.engine.execute_shell(unload_cmd, dry_run=False)
+            if rb_rc != 0:
+                print(f"[Kinetic Kernel Livepatch] [FAILED] Unload failed for {target['cve_id']} (rc={rb_rc}): {(rb_out or '')[:200]}")
+                return False
         marker_raw = target.get("state_marker")
         if marker_raw:
             marker = Path(str(marker_raw))

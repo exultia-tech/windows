@@ -1339,24 +1339,7 @@ def _chk_std_024(adapter: PlatformAdapter, _policy: DriftPolicyInputs) -> Tuple[
 
 def _chk_std_025(adapter: PlatformAdapter, policy: DriftPolicyInputs) -> Tuple[ControlState, str, str, Dict[str, Any]]:
     if adapter.os_family == "windows":
-        res = adapter.run_cmd(["net", "accounts"], timeout=8)
-        if not res or res[0] != 0:
-            return (ControlState.UNKNOWN, "WINDOWS_NET_ACCOUNTS_UNAVAILABLE", "Maximum password age <= 90 days", {})
-        m = re.search(r"(?im)^Maximum password age \(days\):\s*(\S+)", res[1])
-        if not m:
-            return (ControlState.UNKNOWN, "WINDOWS_MAX_PW_AGE_UNPARSEABLE", "<= 90 days", {})
-        raw = m.group(1).strip()
-        if raw.lower() == "unlimited":
-            return (ControlState.DRIFT, "max_pw_age=Unlimited", "<= 90 days", {})
-        try:
-            age = int(raw)
-        except ValueError:
-            return (ControlState.UNKNOWN, f"max_pw_age={raw}", "<= 90 days", {})
-        return (
-            (ControlState.COMPLIANT, f"max_pw_age={age}d", "<= 90 days", {})
-            if 1 <= age <= 90
-            else (ControlState.DRIFT, f"max_pw_age={age}d", "<= 90 days", {})
-        )
+        return (ControlState.UNKNOWN, "WINDOWS_HASH_ALGO_NOT_EXPOSED_VIA_NET_ACCOUNTS", "Password hash algorithm verified via GPO/LSA", {})
     allowed = [a.upper() for a in (policy.password_policy or {}).get("hash_algorithms", ["YESCRYPT", "SHA512", "SHA256"])]
     method = _read_kv_param(adapter, ["/etc/login.defs"], "ENCRYPT_METHOD", " ")
     if method is None:
@@ -3071,6 +3054,27 @@ def _chk_std_074(adapter: PlatformAdapter, policy: DriftPolicyInputs) -> Tuple[C
                 violations.append(f"hostNetwork:{name}")
             if c.get("mountsSocket"):
                 violations.append(f"socketMount:{name}")
+    elif adapter.is_live_posix:
+        d_ps = adapter.run_cmd(["docker", "ps", "-q"], timeout=5)
+        if d_ps and d_ps[0] == 0 and d_ps[1].strip():
+            cids = [x.strip() for x in d_ps[1].splitlines() if x.strip()][:50]
+            d_ins = adapter.run_cmd(["docker", "inspect", *cids], timeout=8)
+            if d_ins and d_ins[0] == 0 and d_ins[1].strip():
+                try:
+                    for c in json.loads(d_ins[1]):
+                        name = str(c.get("Name") or "unknown").lstrip("/")
+                        hc = c.get("HostConfig") or {}
+                        if hc.get("Privileged") and name not in allow_priv:
+                            violations.append(f"privileged:{name}")
+                        if hc.get("NetworkMode") == "host" and name not in allow_hostnet:
+                            violations.append(f"hostNetwork:{name}")
+                        for m in (c.get("Mounts") or []):
+                            src = str(m.get("Source") or "")
+                            if src.endswith("docker.sock") or src.endswith("containerd.sock"):
+                                violations.append(f"socketMount:{name}")
+                                break
+                except Exception:
+                    pass
     if violations:
         return (ControlState.DRIFT, f"{violations}", "no privileged/hostNet/socket mounts or world-accessible sockets", {"violations": violations})
     return (ControlState.COMPLIANT, "container runtime sockets & workloads compliant", "compliant", {})
@@ -3285,22 +3289,22 @@ def _rem_std_078(adapter: PlatformAdapter, _policy: DriftPolicyInputs, dry_run: 
 
 CONTROL_HANDLERS: Dict[str, Tuple[ApplicabilityFn, CheckFn, Optional[RemediateFn], List[str]]] = {
     "STD-001": (_always_applicable, _chk_std_001, _rem_std_001, []),
-    "STD-002": (_always_applicable, _chk_std_002, _rem_std_002, []),
-    "STD-003": (_posix_applicable, _chk_std_003, _rem_std_003, []),
+    "STD-002": (_always_applicable, _chk_std_002, _rem_std_002, ["/var/lib/exultia/pending_security_updates.json"]),
+    "STD-003": (_posix_applicable, _chk_std_003, _rem_std_003, ["/etc/apt/sources.list", "/etc/dnf/dnf.conf", "/etc/yum.conf", "/etc/apk/repositories"]),
     "STD-004": (_posix_applicable, _chk_std_004, None, []),
     "STD-005": (_always_applicable, lambda a, p: _chk_std_005_or_006(a, p, is_cfg_mgmt=True), lambda a, p, d: _rem_std_005_or_006(a, p, d, is_cfg_mgmt=True), []),
     "STD-006": (_always_applicable, lambda a, p: _chk_std_005_or_006(a, p, is_cfg_mgmt=False), lambda a, p, d: _rem_std_005_or_006(a, p, d, is_cfg_mgmt=False), []),
-    "STD-007": (_always_applicable, _chk_std_007, _rem_std_007, []),
+    "STD-007": (_always_applicable, _chk_std_007, _rem_std_007, ["/var/lib/exultia/time_sync_status.json"]),
     "STD-008": (_posix_applicable, _chk_std_008, _rem_std_008, []),
-    "STD-009": (_posix_applicable, _chk_std_009, _rem_std_009, []),
-    "STD-010": (_app_std_010, _chk_std_010, _rem_std_010, []),
-    "STD-011": (_always_applicable, _chk_std_011, _rem_std_011, []),
-    "STD-012": (_posix_applicable, _chk_std_012, _rem_std_012, []),
-    "STD-013": (_posix_applicable, _chk_std_013, _rem_std_013, []),
-    "STD-014": (_posix_applicable, _chk_std_014, _rem_std_014, []),
-    "STD-015": (_posix_applicable, _chk_std_015, _rem_std_015, []),
-    "STD-016": (_posix_applicable, _chk_std_016, _rem_std_016, []),
-    "STD-017": (_posix_applicable, _chk_std_017, _rem_std_017, []),
+    "STD-009": (_posix_applicable, _chk_std_009, _rem_std_009, ["/var/lib/exultia/logging_stack_status.json"]),
+    "STD-010": (_app_std_010, _chk_std_010, _rem_std_010, ["/etc/rsyslog.d/99-exultia-forward.conf"]),
+    "STD-011": (_always_applicable, _chk_std_011, _rem_std_011, ["/etc/audit/rules.d/99-exultia-baseline.rules"]),
+    "STD-012": (_posix_applicable, _chk_std_012, _rem_std_012, ["/etc/logrotate.d/exultia-logs"]),
+    "STD-013": (_posix_applicable, _chk_std_013, _rem_std_013, ["/etc/cron.d/exultia-fim", "/var/lib/exultia/fim_status.json"]),
+    "STD-014": (_posix_applicable, _chk_std_014, _rem_std_014, ["/etc/login.defs", "/etc/profile.d/99-exultia-umask.sh"]),
+    "STD-015": (_posix_applicable, _chk_std_015, _rem_std_015, ["/etc/security/limits.d/99-exultia-coredump.conf"]),
+    "STD-016": (_posix_applicable, _chk_std_016, _rem_std_016, ["/etc/environment", "/etc/profile.d/99-exultia-shell.sh"]),
+    "STD-017": (_posix_applicable, _chk_std_017, _rem_std_017, ["/etc/issue", "/etc/issue.net"]),
     "STD-018": (_posix_applicable, _chk_std_018, None, []),
     "STD-019": (_posix_applicable, _chk_std_019, None, []),
     "STD-020": (_always_applicable, _chk_std_020, _rem_std_020, ["/etc/passwd"]),
@@ -3354,14 +3358,14 @@ CONTROL_HANDLERS: Dict[str, Tuple[ApplicabilityFn, CheckFn, Optional[RemediateFn
     "STD-068": (_app_std_068, _chk_std_068, _rem_std_068, ["/etc/snmp/snmpd.conf"]),
     "STD-069": (_app_std_069, _chk_std_069, _rem_std_069, ["/etc/vsftpd.conf", "/etc/vsftpd/vsftpd.conf"]),
     "STD-070": (_always_applicable, _chk_std_070, _rem_std_070, ["/etc/selinux/config", "/var/lib/exultia/mac_status.json"]),
-    "STD-071": (_posix_applicable, _chk_std_071, _rem_std_071, []),
+    "STD-071": (_posix_applicable, _chk_std_071, _rem_std_071, ["/boot/grub/grub.cfg", "/boot/grub2/grub.cfg", "/boot/loader.conf"]),
     "STD-072": (_posix_applicable, _chk_std_072, _rem_std_072, ["/etc/modprobe.d/99-exultia-blacklist.conf"]),
     "STD-073": (_posix_applicable, lambda a, p: _check_sysctl_set(a, _std_073_map(p)), lambda a, p, d: _rem_sysctl_set(a, _std_073_map(p), d), ["/etc/sysctl.d/99-zz-exultia-drift.conf"]),
     "STD-074": (_app_std_074, _chk_std_074, _rem_std_074, ["/var/lib/exultia/containers_inventory.json"]),
     "STD-075": (_always_applicable, _chk_std_075, _rem_std_075, ["/etc/crypto-policies/config", "/etc/ssl/openssl.cnf"]),
     "STD-076": (_app_std_076, _chk_std_076, _rem_std_076, ["/proc/sys/crypto/fips_enabled"]),
     "STD-077": (_always_applicable, _chk_std_077, _rem_std_077, []),
-    "STD-078": (_posix_applicable, _chk_std_078, _rem_std_078, []),
+    "STD-078": (_posix_applicable, _chk_std_078, None, []),
 }
 
 
@@ -3529,6 +3533,13 @@ def remediate_control(
         ev.gate_status = "REVIEW_ONLY"
         return ev
 
+    # Fail closed on Windows for any control without a native Windows remediator implemented
+    if adapter.os_family == "windows":
+        ev.state = ControlState.REVIEW_REQUIRED
+        ev.gate_status = "UNSUPPORTED_ON_WINDOWS"
+        ev.message = f"Windows host remediation for {spec.control_id} is not implemented; manual GPO/PowerShell remediation required"
+        return ev
+
     gate_ok, gate_msg = _check_gates(spec, policy)
     if not gate_ok:
         ev.gate_status = "BLOCKED"
@@ -3536,7 +3547,7 @@ def remediate_control(
         return ev
 
     handler = CONTROL_HANDLERS[spec.control_id]
-    _, chk_fn, rem_fn, watch_paths = handler
+    app_fn, chk_fn, rem_fn, watch_paths = handler
     if rem_fn is None:
         ev.state = ControlState.REVIEW_REQUIRED
         ev.message = "No automatic remediator registered"
@@ -3643,7 +3654,7 @@ def remediate_control(
         )
 
     # Validation, protected service check, or post-fix re-check failed -> atomic rollback!
-    adapter.restore_backup(backup)
+    rb_restored = bool(adapter.restore_backup(backup))
     fail_reason = rem_msg if not ok else (svc_msg if not svc_ok else f"Post-remediation verification remained {post_state.value}: {post_cur}")
     return ControlEvaluation(
         control=spec,
@@ -3653,10 +3664,10 @@ def remediate_control(
         applicability_reason=ev.applicability_reason,
         automation_level=spec.automation_level,
         gate_status="APPROVED",
-        message=f"Rolled back after validation failure: {fail_reason}",
+        message=f"Rolled back after validation failure: {fail_reason}" if rb_restored else f"Rollback incomplete after validation failure: {fail_reason}",
         pre_change_evidence=ev.pre_change_evidence,
         post_change_evidence=post_ev,
         modified_paths=mod_paths,
-        rollback_performed=True,
+        rollback_performed=rb_restored,
         snapshot_id=snap_id,
     )

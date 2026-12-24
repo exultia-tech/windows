@@ -19,7 +19,7 @@ import tempfile
 from pathlib import Path
 from typing import List, Dict, Optional, Tuple, Any, Callable, Union
 
-from .runtime_env import clean_host_env, resolve_host_binary
+from .runtime_env import clean_host_env, is_test_mode, resolve_host_binary
 from .evidence import ProbeSignal, summarize_probe_signals
 from .drift_adapters import PlatformAdapter, resolve_platform_adapter
 from .drift_controls import detect_ip_forward_exemption, evaluate_control, remediate_control
@@ -186,7 +186,7 @@ def _check_sysctl_sim(key: str, desired: str, custom_root: Optional[Path] = None
 
     if file_val is not None:
         return (file_val != eff_desired, file_val)
-    if platform.system() == "Windows" or os.environ.get("KINETIC_TEST_MODE") == "1":
+    if platform.system() == "Windows" or is_test_mode():
         return (False, eff_desired)
     return (True, "MISSING_CONFIGURATION")
 

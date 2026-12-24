@@ -282,8 +282,9 @@ def _verify_binary_magic(path: Path, platform_key: str) -> Tuple[bool, str]:
     """Ensure staged binary matches expected executable header (ELF on Linux/BSD, PE MZ on Windows)."""
     try:
         size = path.stat().st_size
-        if size < MIN_BINARY_SIZE_BYTES:
-            return (False, f"Staged binary too small ({size} bytes)")
+        min_bytes = 1_000_000 if getattr(sys, "frozen", False) else MIN_BINARY_SIZE_BYTES
+        if size < min_bytes:
+            return (False, f"Staged binary too small ({size} bytes; minimum {min_bytes})")
         with path.open("rb") as fh:
             magic = fh.read(4)
     except OSError as exc:
@@ -604,10 +605,21 @@ class SelfUpdater:
             return None
 
         max_attempts = max(1, int(pending.get("max_boot_attempts") or 2))
-        attempts = int(pending.get("boot_attempts") or 0) + 1
+        ext_attempts = 0
+        if self.attempts_file.is_file():
+            try:
+                raw_cnt = "".join(ch for ch in self.attempts_file.read_text(encoding="utf-8", errors="ignore") if ch.isdigit())
+                ext_attempts = int(raw_cnt) if raw_cnt else 0
+            except Exception:
+                ext_attempts = 0
+        attempts = max(int(pending.get("boot_attempts") or 0), ext_attempts) + 1
         pending["boot_attempts"] = attempts
         pending["last_boot_attempt_at"] = _utc_now_iso()
         _atomic_write_json(self.pending_file, pending)
+        try:
+            self.attempts_file.write_text(f"{attempts}\n", encoding="utf-8")
+        except OSError:
+            pass
 
         if attempts <= max_attempts:
             return None

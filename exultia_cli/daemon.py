@@ -22,7 +22,7 @@ from . import __version__
 from .engine import KineticEngine, _is_custom_remote_http_url
 from .compliance_drift import ComplianceDriftManager, RevertResult
 from .evidence import ProbeSignal, summarize_probe_signals
-from .runtime_env import clean_host_env, resolve_host_binary
+from .runtime_env import clean_host_env, is_test_mode, resolve_host_binary
 from .self_update import handoff_to_updated_binary
 from .webhook import KineticWebhookListener
 
@@ -382,7 +382,7 @@ class KineticDaemon:
         is_live_posix = (
             _plat.system() in ("Linux", "FreeBSD")
             and not self.dry_run
-            and os.environ.get("KINETIC_TEST_MODE") != "1"
+            and not is_test_mode()
             and self.simulated_metrics is None
         )
 
@@ -489,6 +489,48 @@ class KineticDaemon:
                                 reasons.append(f"Canary probe unassessable (fail-closed): {un_msg}")
                     else:
                         signals["service:nginx"] = ProbeSignal.not_applicable("nginx binary or /etc/nginx/nginx.conf not present")
+                elif s_clean in ("apache2", "httpd"):
+                    ap_bin = resolve_host_binary("apachectl", ("/usr/sbin/apachectl", "/sbin/apachectl", "/usr/sbin/httpd"))
+                    if ap_bin:
+                        try:
+                            pr = _sub.run([ap_bin, "-t"], capture_output=True, text=True, timeout=5, env=host_env)
+                            if pr.returncode != 0:
+                                err_a = f"{s_clean} config test failed: {(pr.stderr or pr.stdout or '').strip()[:160]}"
+                                reasons.append(err_a)
+                                signals[f"service:{s_clean}"] = ProbeSignal.flagged(err_a, pr.returncode)
+                            else:
+                                signals[f"service:{s_clean}"] = ProbeSignal.clean(f"{s_clean} config valid", 0)
+                        except Exception as exc:
+                            signals[f"service:{s_clean}"] = ProbeSignal.unassessable(str(exc))
+                elif s_clean in ("postgresql", "postgres"):
+                    pg_bin = resolve_host_binary("pg_isready", ("/usr/bin/pg_isready", "/usr/local/bin/pg_isready"))
+                    if pg_bin:
+                        try:
+                            pr = _sub.run([pg_bin, "-t", "3"], capture_output=True, text=True, timeout=5, env=host_env)
+                            if pr.returncode != 0:
+                                err_pg = f"pg_isready failed (rc={pr.returncode}): {(pr.stderr or pr.stdout or '').strip()[:160]}"
+                                reasons.append(err_pg)
+                                signals["service:postgresql"] = ProbeSignal.flagged(err_pg, pr.returncode)
+                            else:
+                                signals["service:postgresql"] = ProbeSignal.clean("postgresql ready", 0)
+                        except Exception as exc:
+                            signals["service:postgresql"] = ProbeSignal.unassessable(str(exc))
+
+            # Check kernel ring buffer for OOM killer / kernel oops / panic markers
+            dmesg_bin = resolve_host_binary("dmesg", ("/bin/dmesg", "/usr/bin/dmesg"))
+            if dmesg_bin:
+                try:
+                    pr_dm = _sub.run([dmesg_bin, "--since=-2m"], capture_output=True, text=True, timeout=4, env=host_env)
+                    if pr_dm.returncode == 0 and pr_dm.stdout:
+                        low_dm = pr_dm.stdout.lower()
+                        if any(tok in low_dm for tok in ("out of memory: kill process", "killed process", "kernel panic", "kernel bug at")):
+                            msg_dm = "Kernel ring buffer reported OOM/panic/BUG event in last 2m"
+                            reasons.append(msg_dm)
+                            signals["kernel_dmesg"] = ProbeSignal.flagged(msg_dm, True)
+                        else:
+                            signals["kernel_dmesg"] = ProbeSignal.clean("No recent kernel OOM/panic events", 0)
+                except Exception:
+                    pass
 
         elif is_live_posix and _plat.system() == "FreeBSD":
             if _Path("/etc/pf.conf").is_file() and _Path("/sbin/pfctl").exists():
@@ -556,7 +598,7 @@ class KineticDaemon:
         if (
             platform.system() == "Windows"
             and not self.custom_root
-            and os.environ.get("KINETIC_TEST_MODE") != "1"
+            and not is_test_mode()
             and str(self.compliance_mode or "").strip().lower() not in ("std78", "industry_standard", "canonical", "canonical_78")
         ):
             print("[Kinetic Daemon] Skipping POSIX-only (/etc/ssh, /etc/security) drift baseline on Windows Server.")
@@ -693,7 +735,7 @@ class KineticDaemon:
             eff_vendor_native
             and not self.dry_run
             and current_time is None
-            and os.environ.get("KINETIC_TEST_MODE") != "1"
+            and not is_test_mode()
         )
         if can_throttle_vn and vn_state_file.is_file():
             try:
@@ -766,7 +808,7 @@ class KineticDaemon:
         import shutil as _shutil
         from pathlib import Path as _Path
 
-        if _plat.system() not in ("Linux", "FreeBSD") or self.dry_run or os.environ.get("KINETIC_TEST_MODE") == "1":
+        if _plat.system() not in ("Linux", "FreeBSD") or self.dry_run or is_test_mode():
             return
         log_path = _Path("/var/log/exultia/daemon.log")
         try:
@@ -823,7 +865,7 @@ class KineticDaemon:
             and not self.dry_run
             and os.environ.get("EXULTIA_SELF_UPDATE_REEXEC") != "1"
             and (
-                os.environ.get("KINETIC_TEST_MODE") != "1"
+                not is_test_mode()
                 or os.environ.get("EXULTIA_SELF_UPDATE_TEST") == "1"
             )
         )
@@ -844,6 +886,20 @@ class KineticDaemon:
             except Exception as e:
                 sys.stderr.write(f"[Kinetic Daemon Warning] Self-update check warning: {e}\n")
 
+        # 0b. Enforce continuous fleet entitlement downgrade on expired license keys
+        if not self.dry_run and not is_test_mode() and hasattr(self.engine, "verify_commercial_entitlement"):
+            try:
+                if self.fullauto or self.ring not in ("canary", "0", "all", "standard", "prod"):
+                    ent_ok, _ent_meta, ent_msg = self.engine.verify_commercial_entitlement(require_fleet_tier=True)
+                    if not ent_ok:
+                        if self.fullauto:
+                            sys.stderr.write(f"[Exultia License Gate] Disabling fullauto mode (entitlement invalid): {ent_msg}\n")
+                            self.fullauto = False
+                        self.ring = "standard"
+            except Exception as exc:
+                sys.stderr.write(f"[Exultia License Gate] Entitlement check failed ({exc}); clamping fullauto off.\n")
+                self.fullauto = False
+
         print(f"\n[Kinetic Daemon] Starting sync cycle (Ring {self.ring}) from {self.feed_url}...")
         self.engine._defer_cbom_sync = True
         self.engine._daemon_dry_run = bool(self.dry_run)
@@ -852,6 +908,7 @@ class KineticDaemon:
         attempted_count = 0
         drift_reverted_count = 0
         os_patch_applied = 0
+        klp_res: Dict[str, Any] = {}
         klp_verified_new = 0
         klp_guards_new = 0
         klp_verified_active = 0
@@ -885,7 +942,7 @@ class KineticDaemon:
                 not self.dry_run
                 and current_time is None
                 and not is_mocked_fetch
-                and os.environ.get("KINETIC_TEST_MODE") != "1"
+                and not is_test_mode()
                 and os.environ.get("EXULTIA_FORCE_SYNC") != "1"
             )
             skip_feed_poll = False
@@ -950,7 +1007,7 @@ class KineticDaemon:
                 ]
                 is_mocked = hasattr(self.engine.apply_patch, "assert_called")
                 evaluable_hotfixes = list(pending_hotfixes)
-                if not is_mocked and os.environ.get("KINETIC_TEST_MODE") != "1":
+                if not is_mocked and not is_test_mode():
                     if hasattr(self.engine, "is_patch_abstained"):
                         abstained_counts: Dict[str, int] = {}
                         non_abstained: List[Any] = []
