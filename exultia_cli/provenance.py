@@ -95,6 +95,8 @@ def _ed25519_decode(s: bytes):
         raise ValueError("Ed25519 y out of field bounds")
     sign = (s[31] >> 7) & 1
     x = _ed25519_xrecover(y)
+    if x == 0 and sign == 1:
+        raise ValueError("Non-canonical Ed25519 point encoding (x=0, sign=1)")
     if (x & 1) != sign:
         x = q - x
     if (-x * x + y * y - 1 - _ED25519_D * x * x * y * y) % q != 0:
@@ -210,6 +212,8 @@ def _verify_ed25519_openssl(pub_bytes: bytes, message: bytes, sig_bytes: bytes) 
     lib = _OSSL_LIBCRYPTO
     if lib is None:
         return None
+    owns_pkey = False
+    pkey = None
     try:
         with _OSSL_LOCK:
             pkey = _OSSL_PKEY_CACHE.get(pub_bytes)
@@ -219,6 +223,8 @@ def _verify_ed25519_openssl(pub_bytes: bytes, message: bytes, sig_bytes: bytes) 
                     return False
                 if len(_OSSL_PKEY_CACHE) < 64:
                     _OSSL_PKEY_CACHE[pub_bytes] = pkey
+                else:
+                    owns_pkey = True
         ctx = lib.EVP_MD_CTX_new()
         if not ctx:
             return None
@@ -230,6 +236,12 @@ def _verify_ed25519_openssl(pub_bytes: bytes, message: bytes, sig_bytes: bytes) 
             lib.EVP_MD_CTX_free(ctx)
     except Exception:
         return None
+    finally:
+        if owns_pkey and pkey and hasattr(lib, "EVP_PKEY_free"):
+            try:
+                lib.EVP_PKEY_free(pkey)
+            except Exception:
+                pass
 
 
 def verify_ed25519_signature(pub_bytes: bytes, message: bytes, sig_bytes: bytes) -> bool:
@@ -291,25 +303,39 @@ class ProvenanceVerifier:
     DEFAULT_ED25519_PUBKEY_HEX = "697387a02d023e171b2fc82d4d8b2cc2264816278caec71b191edad5fa570853"
     DEFAULT_ED25519_ROOT_KEY_ID = "exultia-root-v1"
     _delegated_keys: Dict[str, Dict[str, Any]] = {}
+    _delegated_keys_by_root: Dict[str, Dict[str, Dict[str, Any]]] = {}
     _revoked_key_ids: set[str] = set()
+    _revoked_key_ids_by_root: Dict[str, set[str]] = {}
     _trusted_keys_lock = threading.Lock()
+    _cli_allow_custom_pubkey: bool = False
 
-    @staticmethod
-    def allows_custom_pubkey() -> bool:
+    @classmethod
+    def set_cli_allow_custom_pubkey(cls, allowed: bool) -> None:
+        cls._cli_allow_custom_pubkey = bool(allowed)
+
+    @classmethod
+    def allows_custom_pubkey(cls) -> bool:
         """
         Implicit EXULTIA_PROVENANCE_PUBKEY overrides are rejected in normal production runs
-        to protect the compiled-in trust root (H1); allowed only in test mode or explicit opt-in.
+        to protect the compiled-in trust root (H1); allowed only in test mode, explicit CLI
+        opt-in, or unfrozen EXULTIA_ALLOW_CUSTOM_PUBKEY=1.
         """
-        return (
+        return bool(
             is_test_mode()
-            or os.environ.get("EXULTIA_ALLOW_CUSTOM_PUBKEY") == "1"
+            or cls._cli_allow_custom_pubkey
+            or (
+                not getattr(sys, "frozen", False)
+                and os.environ.get("EXULTIA_ALLOW_CUSTOM_PUBKEY") == "1"
+            )
         )
 
     @classmethod
     def reset_delegated_keys(cls) -> None:
         with cls._trusted_keys_lock:
             cls._delegated_keys.clear()
+            cls._delegated_keys_by_root.clear()
             cls._revoked_key_ids.clear()
+            cls._revoked_key_ids_by_root.clear()
 
     @classmethod
     def load_trusted_keys_state(
@@ -327,6 +353,18 @@ class ProvenanceVerifier:
         if not isinstance(raw, dict):
             return
         ref_now = now_utc or datetime.now(timezone.utc)
+        revoked = {
+            str(kid).strip()
+            for kid in (raw.get("revokedKeyIds") or [])
+            if str(kid or "").strip()
+        }
+        # Always honor revocations even if the delegation document is expired or unsigned.
+        if revoked:
+            with cls._trusted_keys_lock:
+                cls._revoked_key_ids.update(revoked)
+                for pk_rm in [k for k, v in cls._delegated_keys.items() if str(v.get("keyId") or "").strip() in revoked]:
+                    cls._delegated_keys.pop(pk_rm, None)
+
         top_exp_raw = str(raw.get("expiresAt") or "").strip()
         if top_exp_raw:
             try:
@@ -337,13 +375,49 @@ class ProvenanceVerifier:
                     return
             except Exception:
                 return
-        revoked = {
-            str(kid).strip()
-            for kid in (raw.get("revokedKeyIds") or [])
-            if str(kid or "").strip()
-        }
+        else:
+            top_exp_dt = None
+
+        active_root = cls.DEFAULT_ED25519_PUBKEY_HEX
+        env_pk = (os.environ.get("EXULTIA_PROVENANCE_PUBKEY") or "").strip().lower()
+        if cls.allows_custom_pubkey() and re.fullmatch(r"[0-9a-f]{64}", env_pk):
+            active_root = env_pk
+
+        delegated_source = raw.get("delegatedKeys") or []
+        signed_kd = raw.get("signedKeyDelegation")
+        if isinstance(signed_kd, dict):
+            kd_ok, _kd_msg, kd_info = cls._validate_key_delegation(
+                {"keyDelegation": signed_kd},
+                explicit_pubkey_hex=active_root,
+                now_utc=ref_now,
+            )
+            if not kd_ok or kd_info is None:
+                return
+            if kd_info["revoked"]:
+                revoked.update(kd_info["revoked"])
+                with cls._trusted_keys_lock:
+                    cls._revoked_key_ids.update(revoked)
+            delegated_source = kd_info["delegated_list"]
+        elif "rootSignature" in raw:
+            kd_candidate = {k: v for k, v in raw.items() if k not in ("updatedAt", "rootPubkeyHex")}
+            kd_ok, _kd_msg, kd_info = cls._validate_key_delegation(
+                {"keyDelegation": kd_candidate},
+                explicit_pubkey_hex=active_root,
+                now_utc=ref_now,
+            )
+            if not kd_ok or kd_info is None:
+                return
+            if kd_info["revoked"]:
+                revoked.update(kd_info["revoked"])
+                with cls._trusted_keys_lock:
+                    cls._revoked_key_ids.update(revoked)
+            delegated_source = kd_info["delegated_list"]
+        elif getattr(sys, "frozen", False) or not is_test_mode():
+            # Refuse unsigned delegatedKeys outside test mode (revocations above were still applied).
+            return
+
         delegated: Dict[str, Dict[str, Any]] = {}
-        for item in (raw.get("delegatedKeys") or []):
+        for item in delegated_source:
             if not isinstance(item, dict):
                 continue
             kid = str(item.get("keyId") or "").strip()
@@ -355,6 +429,9 @@ class ProvenanceVerifier:
                 exp_dt = datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
                 if exp_dt.tzinfo is None:
                     exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                if top_exp_dt is not None and exp_dt > top_exp_dt:
+                    exp_dt = top_exp_dt
+                    exp_raw = top_exp_raw
                 if ref_now > exp_dt:
                     continue
             except Exception:
@@ -365,38 +442,37 @@ class ProvenanceVerifier:
             cls._revoked_key_ids.update(revoked)
             cls._delegated_keys.clear()
             cls._delegated_keys.update(delegated)
+            cls._delegated_keys_by_root[active_root] = dict(delegated)
 
     @classmethod
-    def verify_and_apply_key_delegation(
+    def _validate_key_delegation(
         cls,
         manifest: Dict[str, Any],
         *,
         state_path: Optional[Path] = None,
         explicit_pubkey_hex: Optional[str] = None,
         now_utc: Optional[datetime] = None,
-        persist: bool = True,
-        apply_global: bool = True,
-    ) -> Tuple[bool, str]:
+    ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
         kd = manifest.get("keyDelegation")
         if kd is None:
-            return (True, "NO_KEY_DELEGATION")
+            return (True, "NO_KEY_DELEGATION", None)
         if not isinstance(kd, dict):
-            return (False, "KEY_DELEGATION_MALFORMED")
+            return (False, "KEY_DELEGATION_MALFORMED", None)
         if str(kd.get("schemaVersion") or "") != "exultia-key-delegation-v1":
-            return (False, f"KEY_DELEGATION_UNSUPPORTED_SCHEMA:{kd.get('schemaVersion')}")
+            return (False, f"KEY_DELEGATION_UNSUPPORTED_SCHEMA:{kd.get('schemaVersion')}", None)
         exp_raw = str(kd.get("expiresAt") or "").strip()
         gen_raw = str(kd.get("generatedAt") or "").strip()
         if not exp_raw or not gen_raw:
-            return (False, "KEY_DELEGATION_MISSING_TIMESTAMPS")
+            return (False, "KEY_DELEGATION_MISSING_TIMESTAMPS", None)
         ref_now = now_utc or datetime.now(timezone.utc)
         try:
             exp_dt = datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
             if exp_dt.tzinfo is None:
                 exp_dt = exp_dt.replace(tzinfo=timezone.utc)
         except Exception:
-            return (False, f"KEY_DELEGATION_INVALID_EXPIRY:{exp_raw}")
+            return (False, f"KEY_DELEGATION_INVALID_EXPIRY:{exp_raw}", None)
         if ref_now > exp_dt:
-            return (False, f"KEY_DELEGATION_EXPIRED:{exp_raw}")
+            return (False, f"KEY_DELEGATION_EXPIRED:{exp_raw}", None)
 
         body_obj = {k: v for k, v in kd.items() if k not in ("delegationDigest", "rootSignature")}
         computed = "sha256:" + hashlib.sha256(
@@ -404,41 +480,54 @@ class ProvenanceVerifier:
         ).hexdigest()
         claimed = str(kd.get("delegationDigest") or "").strip().lower()
         if not hmac.compare_digest(claimed, computed.lower()):
-            return (False, f"KEY_DELEGATION_DIGEST_MISMATCH:{claimed}!={computed}")
+            return (False, f"KEY_DELEGATION_DIGEST_MISMATCH:{claimed}!={computed}", None)
 
         root_sig = str(kd.get("rootSignature") or "").strip()
         if not root_sig.lower().startswith("ed25519:"):
-            return (False, "KEY_DELEGATION_MISSING_ROOT_SIGNATURE")
+            return (False, "KEY_DELEGATION_MISSING_ROOT_SIGNATURE", None)
         root_hex_sig = root_sig.split(":", 1)[1].strip().lower()
         if not re.fullmatch(r"[0-9a-f]{128}", root_hex_sig):
-            return (False, "KEY_DELEGATION_MALFORMED_ROOT_SIGNATURE")
+            return (False, "KEY_DELEGATION_MALFORMED_ROOT_SIGNATURE", None)
 
-        root_pub = cls.DEFAULT_ED25519_PUBKEY_HEX
+        norm_explicit = ""
         if explicit_pubkey_hex and re.fullmatch(r"[0-9a-f]{64}", explicit_pubkey_hex.strip().lower()):
-            root_pub = explicit_pubkey_hex.strip().lower()
+            norm_explicit = explicit_pubkey_hex.strip().lower()
+        root_pub = cls.DEFAULT_ED25519_PUBKEY_HEX
+        if norm_explicit:
+            root_pub = norm_explicit
         elif cls.allows_custom_pubkey() and (os.environ.get("EXULTIA_PROVENANCE_PUBKEY") or "").strip():
             cand = os.environ["EXULTIA_PROVENANCE_PUBKEY"].strip().lower()
             if re.fullmatch(r"[0-9a-f]{64}", cand):
                 root_pub = cand
+        is_non_default_explicit = bool(norm_explicit and norm_explicit != cls.DEFAULT_ED25519_PUBKEY_HEX)
+
         msg = f"exultia-key-delegation-v1:{computed.lower()}".encode("utf-8")
         if not verify_ed25519_signature(bytes.fromhex(root_pub), msg, bytes.fromhex(root_hex_sig)):
-            return (False, "KEY_DELEGATION_ROOT_SIGNATURE_INVALID")
+            return (False, "KEY_DELEGATION_ROOT_SIGNATURE_INVALID", None)
 
         with cls._trusted_keys_lock:
-            revoked = set(cls._revoked_key_ids)
+            if is_non_default_explicit:
+                revoked = set(cls._revoked_key_ids_by_root.get(root_pub, set()))
+            else:
+                revoked = set(cls._revoked_key_ids) | set(cls._revoked_key_ids_by_root.get(root_pub, set()))
         revoked.update(
             str(kid).strip()
             for kid in (kd.get("revokedKeyIds") or [])
             if str(kid or "").strip()
         )
-        trusted_file = (state_path.parent / "trusted_keys.json") if (state_path is not None and persist) else None
         if state_path is not None:
             _tf_read = state_path.parent / "trusted_keys.json"
             if _tf_read.is_file():
                 try:
                     prev_raw = json.loads(_tf_read.read_text(encoding="utf-8"))
                     if isinstance(prev_raw, dict):
-                        revoked.update(str(x).strip() for x in (prev_raw.get("revokedKeyIds") or []) if str(x or "").strip())
+                        prev_root = str(prev_raw.get("rootPubkeyHex") or "").strip().lower()
+                        if (not is_non_default_explicit) or (prev_root == root_pub):
+                            revoked.update(
+                                str(x).strip()
+                                for x in (prev_raw.get("revokedKeyIds") or [])
+                                if str(x or "").strip()
+                            )
                 except Exception:
                     pass
 
@@ -446,18 +535,18 @@ class ProvenanceVerifier:
         delegated_list: List[Dict[str, Any]] = []
         for entry in (kd.get("delegatedKeys") or []):
             if not isinstance(entry, dict):
-                return (False, "KEY_DELEGATION_INVALID_KEY_ENTRY")
+                return (False, "KEY_DELEGATION_INVALID_KEY_ENTRY", None)
             kid = str(entry.get("keyId") or "").strip()
             pk = str(entry.get("pubkeyHex") or "").strip().lower()
             k_exp_raw = str(entry.get("expiresAt") or exp_raw).strip()
             if not kid or not re.fullmatch(r"[0-9a-f]{64}", pk):
-                return (False, f"KEY_DELEGATION_BAD_KEY:{kid}")
+                return (False, f"KEY_DELEGATION_BAD_KEY:{kid}", None)
             try:
                 k_exp_dt = datetime.fromisoformat(k_exp_raw.replace("Z", "+00:00"))
                 if k_exp_dt.tzinfo is None:
                     k_exp_dt = k_exp_dt.replace(tzinfo=timezone.utc)
             except Exception:
-                return (False, f"KEY_DELEGATION_INVALID_KEY_EXPIRY:{kid}")
+                return (False, f"KEY_DELEGATION_INVALID_KEY_EXPIRY:{kid}", None)
             if k_exp_dt > exp_dt:
                 k_exp_dt = exp_dt
                 k_exp_raw = exp_raw
@@ -468,13 +557,56 @@ class ProvenanceVerifier:
             delegated_list.append(rec)
             delegated_map[pk] = {**rec, "roles": set(roles)}
 
+        info: Dict[str, Any] = {
+            "root_pub": root_pub,
+            "is_non_default_explicit": is_non_default_explicit,
+            "kd": kd,
+            "gen_raw": gen_raw,
+            "exp_raw": exp_raw,
+            "delegation_digest": claimed,
+            "root_signature": root_sig,
+            "revoked": revoked,
+            "delegated_map": delegated_map,
+            "delegated_list": delegated_list,
+        }
+        return (True, f"Verified key delegation ({len(delegated_list)} active key(s))", info)
+
+    @classmethod
+    def _apply_validated_key_delegation(
+        cls,
+        kd_info: Dict[str, Any],
+        *,
+        state_path: Optional[Path] = None,
+        persist: bool = True,
+        apply_global: bool = True,
+    ) -> None:
+        root_pub = kd_info["root_pub"]
+        is_non_default_explicit = bool(kd_info["is_non_default_explicit"])
+        revoked = set(kd_info["revoked"])
+        delegated_map = kd_info["delegated_map"]
+        delegated_list = kd_info["delegated_list"]
+
         if apply_global:
             with cls._trusted_keys_lock:
-                cls._revoked_key_ids.update(revoked)
-                cls._delegated_keys.clear()
-                cls._delegated_keys.update(delegated_map)
+                cls._revoked_key_ids_by_root.setdefault(root_pub, set()).update(revoked)
+                cls._delegated_keys_by_root[root_pub] = dict(delegated_map)
+                if not is_non_default_explicit:
+                    cls._revoked_key_ids.update(revoked)
+                    cls._delegated_keys.clear()
+                    cls._delegated_keys.update(delegated_map)
 
+        trusted_file = (state_path.parent / "trusted_keys.json") if (state_path is not None and persist) else None
         if trusted_file is not None:
+            if is_non_default_explicit and getattr(sys, "frozen", False) and not cls.allows_custom_pubkey():
+                return
+            if is_non_default_explicit and trusted_file.is_file():
+                try:
+                    prev_raw = json.loads(trusted_file.read_text(encoding="utf-8"))
+                    prev_root = str(prev_raw.get("rootPubkeyHex") or "").strip().lower() if isinstance(prev_raw, dict) else ""
+                    if prev_root in ("", cls.DEFAULT_ED25519_PUBKEY_HEX):
+                        return
+                except Exception:
+                    return
             trusted_file.parent.mkdir(parents=True, exist_ok=True)
             tmp_tk: Optional[Path] = None
             try:
@@ -491,10 +623,14 @@ class ProvenanceVerifier:
                         json.dumps(
                             {
                                 "schemaVersion": "exultia-key-delegation-v1",
-                                "updatedAt": gen_raw,
-                                "expiresAt": exp_raw,
-                                "revokedKeyIds": sorted(cls._revoked_key_ids),
+                                "rootPubkeyHex": root_pub,
+                                "updatedAt": kd_info["gen_raw"],
+                                "expiresAt": kd_info["exp_raw"],
+                                "delegationDigest": kd_info["delegation_digest"],
+                                "rootSignature": kd_info["root_signature"],
+                                "revokedKeyIds": sorted(revoked),
                                 "delegatedKeys": delegated_list,
+                                "signedKeyDelegation": kd_info["kd"],
                             },
                             separators=(",", ":"),
                         )
@@ -509,7 +645,34 @@ class ProvenanceVerifier:
                     except Exception:
                         pass
                 raise
-        return (True, f"Verified key delegation ({len(delegated_list)} active key(s))")
+
+    @classmethod
+    def verify_and_apply_key_delegation(
+        cls,
+        manifest: Dict[str, Any],
+        *,
+        state_path: Optional[Path] = None,
+        explicit_pubkey_hex: Optional[str] = None,
+        now_utc: Optional[datetime] = None,
+        persist: bool = True,
+        apply_global: bool = True,
+    ) -> Tuple[bool, str]:
+        ok, msg, kd_info = cls._validate_key_delegation(
+            manifest,
+            state_path=state_path,
+            explicit_pubkey_hex=explicit_pubkey_hex,
+            now_utc=now_utc,
+        )
+        if not ok or kd_info is None:
+            return (ok, msg)
+        if apply_global or persist:
+            cls._apply_validated_key_delegation(
+                kd_info,
+                state_path=state_path,
+                persist=persist,
+                apply_global=apply_global,
+            )
+        return (True, msg)
 
     @classmethod
     def _resolve_trusted_pubkeys(
@@ -518,20 +681,46 @@ class ProvenanceVerifier:
         role: str = "patch",
         key_id: Optional[str] = None,
         explicit_pubkey_hex: Optional[str] = None,
+        candidate_delegated: Optional[Dict[str, Dict[str, Any]]] = None,
+        candidate_revoked: Optional[set[str]] = None,
     ) -> Tuple[List[str], Optional[str]]:
         clean_kid = str(key_id or "").strip()
-        with cls._trusted_keys_lock:
-            if clean_kid and clean_kid in cls._revoked_key_ids:
-                return ([], f"Provenance signing key revoked: {clean_kid}")
-            revoked_snap = set(cls._revoked_key_ids)
-            delegated_snap = [dict(v) for v in cls._delegated_keys.values()]
-
         if explicit_pubkey_hex:
             norm_exp = explicit_pubkey_hex.strip().lower()
             if not re.fullmatch(r"[0-9a-f]{64}", norm_exp):
                 return ([], "Invalid Ed25519 provenance public key configuration")
             keys = [norm_exp]
+            is_non_default_explicit = norm_exp != cls.DEFAULT_ED25519_PUBKEY_HEX
+            with cls._trusted_keys_lock:
+                scoped_revoked = set(cls._revoked_key_ids_by_root.get(norm_exp, set()))
+                if not is_non_default_explicit:
+                    scoped_revoked |= set(cls._revoked_key_ids)
+                if candidate_revoked:
+                    scoped_revoked |= set(candidate_revoked)
+                if clean_kid and clean_kid in scoped_revoked:
+                    return ([], f"Provenance signing key revoked: {clean_kid}")
+                revoked_snap = scoped_revoked
+                if candidate_delegated is not None:
+                    delegated_snap = [dict(v) for v in candidate_delegated.values()]
+                else:
+                    delegated_snap = [dict(v) for v in cls._delegated_keys_by_root.get(norm_exp, {}).values()]
+                    if not is_non_default_explicit and not delegated_snap:
+                        delegated_snap = [dict(v) for v in cls._delegated_keys.values()]
+            root_key_ids = {f"ed25519:{norm_exp[:16]}"}
+            if not is_non_default_explicit:
+                root_key_ids.add(cls.DEFAULT_ED25519_ROOT_KEY_ID)
         else:
+            with cls._trusted_keys_lock:
+                revoked_snap = set(cls._revoked_key_ids)
+                if candidate_revoked:
+                    revoked_snap |= set(candidate_revoked)
+                if clean_kid and clean_kid in revoked_snap:
+                    return ([], f"Provenance signing key revoked: {clean_kid}")
+                if candidate_delegated is not None:
+                    delegated_snap = [dict(v) for v in candidate_delegated.values()]
+                else:
+                    delegated_snap = [dict(v) for v in cls._delegated_keys.values()]
+
             env_pk = (os.environ.get("EXULTIA_PROVENANCE_PUBKEY") or "").strip().lower()
             if cls.allows_custom_pubkey() and env_pk:
                 if not re.fullmatch(r"[0-9a-f]{64}", env_pk):
@@ -539,6 +728,11 @@ class ProvenanceVerifier:
                 keys = [env_pk]
             else:
                 keys = [cls.DEFAULT_ED25519_PUBKEY_HEX]
+            root_key_ids = {
+                cls.DEFAULT_ED25519_ROOT_KEY_ID,
+                f"ed25519:{cls.DEFAULT_ED25519_PUBKEY_HEX[:16]}",
+                f"ed25519:{keys[0][:16]}",
+            }
 
         now_dt = datetime.now(timezone.utc)
         for d in delegated_snap:
@@ -547,7 +741,7 @@ class ProvenanceVerifier:
             roles = d.get("roles") or set()
             if role not in roles and "*" not in roles:
                 continue
-            if clean_kid and clean_kid not in (cls.DEFAULT_ED25519_ROOT_KEY_ID, f"ed25519:{cls.DEFAULT_ED25519_PUBKEY_HEX[:16]}") and d.get("keyId") != clean_kid:
+            if clean_kid and clean_kid not in root_key_ids and d.get("keyId") != clean_kid:
                 continue
             try:
                 exp_dt = datetime.fromisoformat(str(d.get("expiresAt") or "").replace("Z", "+00:00"))
@@ -674,6 +868,8 @@ class ProvenanceVerifier:
         role: str = "patch",
         key_id: Optional[str] = None,
         explicit_pubkey_hex: Optional[str] = None,
+        candidate_delegated: Optional[Dict[str, Dict[str, Any]]] = None,
+        candidate_revoked: Optional[set[str]] = None,
     ) -> Tuple[bool, str]:
         """Verify Ed25519 (pinned Root + non-revoked delegated keys) or HMAC-SHA256 provenance signature."""
         sig_str = (signature or "").strip()
@@ -692,6 +888,8 @@ class ProvenanceVerifier:
                 role=role,
                 key_id=key_id,
                 explicit_pubkey_hex=explicit_pubkey_hex,
+                candidate_delegated=candidate_delegated,
+                candidate_revoked=candidate_revoked,
             )
             if err_msg or not pub_keys:
                 return (False, err_msg or "Invalid Ed25519 provenance public key configuration")
@@ -702,6 +900,10 @@ class ProvenanceVerifier:
             return (False, "Ed25519 cryptographic signature verification failed")
 
         if scheme in ("hmac", "hmac-sha256"):
+            if explicit_pubkey_hex:
+                return (False, "HMAC signature rejected when explicit Ed25519 public key pinning is required")
+            if getattr(sys, "frozen", False) and not cls.allows_custom_pubkey():
+                return (False, "HMAC provenance signatures are disabled in official frozen binaries")
             resolved_hmac_key = (hmac_key or os.environ.get("EXULTIA_PROVENANCE_HMAC_KEY") or "").strip()
             if not resolved_hmac_key:
                 return (False, "HMAC signature rejected because EXULTIA_PROVENANCE_HMAC_KEY is not configured")
@@ -798,8 +1000,9 @@ class ProvenanceVerifier:
             )
 
         patch_kd = getattr(patch.provenance, "key_delegation", None)
+        patch_kd_info: Optional[Dict[str, Any]] = None
         if isinstance(patch_kd, dict):
-            kd_ok, kd_msg = cls.verify_and_apply_key_delegation({"keyDelegation": patch_kd})
+            kd_ok, kd_msg, patch_kd_info = cls._validate_key_delegation({"keyDelegation": patch_kd})
             if not kd_ok:
                 return (False, f"Patch keyDelegation verification failed: {kd_msg}")
 
@@ -809,6 +1012,8 @@ class ProvenanceVerifier:
             domain_prefix="exultia-provenance-v2",
             role="patch",
             key_id=getattr(patch.provenance, "key_id", None) or None,
+            candidate_delegated=patch_kd_info["delegated_map"] if patch_kd_info else None,
+            candidate_revoked=patch_kd_info["revoked"] if patch_kd_info else None,
         )
         if not sig_ok:
             return (False, sig_msg)
@@ -817,6 +1022,9 @@ class ProvenanceVerifier:
         safe_ok, safe_msg = cls.verify_command_safety(patch)
         if not safe_ok:
             return (False, safe_msg)
+
+        if patch_kd_info is not None:
+            cls._apply_validated_key_delegation(patch_kd_info, persist=False, apply_global=True)
 
         return (True, f"Verified SLSA Build Level 2 & Cryptographic Provenance ({patch.provenance.signed_by}, {sig_msg})")
 
@@ -849,30 +1057,18 @@ class ProvenanceVerifier:
         except Exception as exc:
             return (False, {"error": f"Failed decoding DSSE payload: {exc}"})
 
-        sig_key_id: Optional[str] = None
-        for sig_entry in signatures:
-            if isinstance(sig_entry, dict) and sig_entry.get("keyid"):
-                sig_key_id = str(sig_entry.get("keyid")).strip()
-                break
-
         has_key_delegation = isinstance(attestation_doc, dict) and isinstance(attestation_doc.get("keyDelegation"), dict)
+        att_kd_info: Optional[Dict[str, Any]] = None
         if has_key_delegation:
-            kd_ok, kd_msg = cls.verify_and_apply_key_delegation(
+            kd_ok, kd_msg, att_kd_info = cls._validate_key_delegation(
                 attestation_doc,
                 explicit_pubkey_hex=pubkey_hex,
-                persist=False,
-                apply_global=True,
             )
             if not kd_ok:
                 return (False, {"error": f"Attestation keyDelegation verification failed: {kd_msg}"})
 
-        candidate_pubs, pub_err = cls._resolve_trusted_pubkeys(
-            role="attestation",
-            key_id=sig_key_id,
-            explicit_pubkey_hex=pubkey_hex,
-        )
-        if pub_err or not candidate_pubs:
-            return (False, {"error": pub_err or "Invalid Ed25519 public key hex"})
+        cand_del = att_kd_info["delegated_map"] if att_kd_info else None
+        cand_rev = att_kd_info["revoked"] if att_kd_info else None
 
         # DSSE PAE: "DSSEv1 " + len(type_bytes) + " " + type + " " + len(body) + " " + body
         pae_prefix = f"DSSEv1 {len(payload_type.encode('utf-8'))} {payload_type} {len(payload_bytes)} ".encode("utf-8")
@@ -880,7 +1076,8 @@ class ProvenanceVerifier:
 
         sig_valid = False
         matched_keyid = None
-        resolved_pub = candidate_pubs[0]
+        resolved_pub: Optional[str] = None
+        last_pub_err: Optional[str] = None
         for sig_entry in signatures:
             if not isinstance(sig_entry, dict):
                 continue
@@ -890,11 +1087,19 @@ class ProvenanceVerifier:
             except Exception:
                 continue
             entry_kid = str(sig_entry.get("keyid") or "").strip()
-            if entry_kid:
-                with cls._trusted_keys_lock:
-                    if entry_kid in cls._revoked_key_ids:
-                        continue
-            for pub_cand in candidate_pubs:
+            entry_pubs, entry_err = cls._resolve_trusted_pubkeys(
+                role="attestation",
+                key_id=entry_kid or None,
+                explicit_pubkey_hex=pubkey_hex,
+                candidate_delegated=cand_del,
+                candidate_revoked=cand_rev,
+            )
+            if entry_err or not entry_pubs:
+                last_pub_err = entry_err or last_pub_err
+                continue
+            if resolved_pub is None:
+                resolved_pub = entry_pubs[0]
+            for pub_cand in entry_pubs:
                 if verify_ed25519_signature(bytes.fromhex(pub_cand), pae_bytes, sig_bytes):
                     sig_valid = True
                     matched_keyid = sig_entry.get("keyid")
@@ -904,7 +1109,13 @@ class ProvenanceVerifier:
                 break
 
         if not sig_valid:
-            return (False, {"error": "DSSE Ed25519 signature verification FAILED", "publicKeyHex": resolved_pub})
+            return (
+                False,
+                {
+                    "error": last_pub_err if resolved_pub is None and last_pub_err else "DSSE Ed25519 signature verification FAILED",
+                    "publicKeyHex": resolved_pub,
+                },
+            )
 
         if str(statement.get("_type") or "") != "https://in-toto.io/Statement/v1":
             return (False, {"error": f"Unexpected DSSE statement _type: {statement.get('_type')!r}"})
@@ -953,13 +1164,8 @@ class ProvenanceVerifier:
                     },
                 )
 
-        if has_key_delegation:
-            cls.verify_and_apply_key_delegation(
-                attestation_doc,
-                explicit_pubkey_hex=pubkey_hex,
-                persist=True,
-                apply_global=True,
-            )
+        if att_kd_info is not None:
+            cls._apply_validated_key_delegation(att_kd_info, persist=False, apply_global=True)
 
         return (
             True,
@@ -1055,16 +1261,15 @@ class ProvenanceVerifier:
         if not hmac.compare_digest(claimed_digest, computed_digest.lower()):
             return (False, f"FEED_METADATA_DIGEST_MISMATCH:{claimed_digest}!={computed_digest}")
 
-        # Validate keyDelegation in-memory without persisting to trusted_keys.json until
+        # Validate keyDelegation purely without mutating global or persisted trust state until
         # feedMetadata signature AND snapshotSeq anti-rollback checks have passed.
         has_feed_kd = isinstance(feed_metadata.get("keyDelegation"), dict)
+        feed_kd_info: Optional[Dict[str, Any]] = None
         if has_feed_kd:
-            kd_ok, kd_msg = cls.verify_and_apply_key_delegation(
+            kd_ok, kd_msg, feed_kd_info = cls._validate_key_delegation(
                 feed_metadata,
                 state_path=state_path,
                 now_utc=ref_now,
-                persist=False,
-                apply_global=True,
             )
             if not kd_ok:
                 return (False, kd_msg)
@@ -1076,6 +1281,8 @@ class ProvenanceVerifier:
                 sig,
                 role="feed",
                 key_id=str(feed_metadata.get("keyId") or "") or None,
+                candidate_delegated=feed_kd_info["delegated_map"] if feed_kd_info else None,
+                candidate_revoked=feed_kd_info["revoked"] if feed_kd_info else None,
             )
             if not sig_ok:
                 return (False, f"FEED_METADATA_SIG_INVALID:{sig_msg}")
@@ -1093,11 +1300,10 @@ class ProvenanceVerifier:
                         return (False, f"FEED_METADATA_ROLLBACK_REPLAY:{snapshot_seq}<{prev_seq}")
                 except Exception:
                     return (False, "FEED_METADATA_STATE_CORRUPT")
-            if has_feed_kd:
-                cls.verify_and_apply_key_delegation(
-                    feed_metadata,
+            if feed_kd_info is not None:
+                cls._apply_validated_key_delegation(
+                    feed_kd_info,
                     state_path=state_path,
-                    now_utc=ref_now,
                     persist=True,
                     apply_global=True,
                 )
@@ -1133,6 +1339,12 @@ class ProvenanceVerifier:
                     except Exception:
                         pass
                 raise
+        elif feed_kd_info is not None:
+            cls._apply_validated_key_delegation(
+                feed_kd_info,
+                persist=False,
+                apply_global=True,
+            )
 
         return (True, f"Verified feedMetadata seq={snapshot_seq}")
 
@@ -1197,14 +1409,13 @@ class ProvenanceVerifier:
             return (False, f"MIRROR_MANIFEST_DIGEST_MISMATCH:{claimed_digest}!={computed_digest}")
 
         has_manifest_kd = isinstance(manifest.get("keyDelegation"), dict)
+        manifest_kd_info: Optional[Dict[str, Any]] = None
         if has_manifest_kd:
-            kd_ok, kd_msg = cls.verify_and_apply_key_delegation(
+            kd_ok, kd_msg, manifest_kd_info = cls._validate_key_delegation(
                 manifest,
                 state_path=state_path,
                 explicit_pubkey_hex=explicit_pubkey_hex,
                 now_utc=ref_now,
-                persist=False,
-                apply_global=True,
             )
             if not kd_ok:
                 return (False, kd_msg)
@@ -1217,6 +1428,8 @@ class ProvenanceVerifier:
                 role="manifest",
                 key_id=str(manifest.get("keyId") or "") or None,
                 explicit_pubkey_hex=explicit_pubkey_hex,
+                candidate_delegated=manifest_kd_info["delegated_map"] if manifest_kd_info else None,
+                candidate_revoked=manifest_kd_info["revoked"] if manifest_kd_info else None,
             )
             if not sig_ok:
                 return (False, f"MIRROR_MANIFEST_SIG_INVALID:{sig_msg}")
@@ -1234,12 +1447,10 @@ class ProvenanceVerifier:
                         return (False, f"MIRROR_MANIFEST_ROLLBACK_REPLAY:{snapshot_seq}<{prev_seq}")
                 except Exception:
                     return (False, "MIRROR_MANIFEST_STATE_CORRUPT")
-            if has_manifest_kd:
-                cls.verify_and_apply_key_delegation(
-                    manifest,
+            if manifest_kd_info is not None:
+                cls._apply_validated_key_delegation(
+                    manifest_kd_info,
                     state_path=state_path,
-                    explicit_pubkey_hex=explicit_pubkey_hex,
-                    now_utc=ref_now,
                     persist=True,
                     apply_global=True,
                 )
@@ -1275,6 +1486,12 @@ class ProvenanceVerifier:
                     except Exception:
                         pass
                 raise
+        elif manifest_kd_info is not None:
+            cls._apply_validated_key_delegation(
+                manifest_kd_info,
+                persist=False,
+                apply_global=True,
+            )
 
         return (True, f"Verified mirror manifest seq={snapshot_seq}")
 

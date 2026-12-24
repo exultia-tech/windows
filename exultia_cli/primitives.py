@@ -566,16 +566,36 @@ def _get_pkg_installed_version(family: str, pkg_name: str) -> str:
         return ""
     try:
         if family in ("ubuntu", "debian"):
-            r = _run_argv(["dpkg-query", "-W", "-f=${Version}", pkg_name], timeout=15)
-            return r.stdout.strip() if r.returncode == 0 else ""
-        if family in ("rhel", "suse"):
-            r = _run_argv(["rpm", "-q", "--qf", "%{EPOCH}:%{VERSION}-%{RELEASE}", pkg_name], timeout=15)
+            r = _run_argv(["dpkg-query", "-W", "-f=${Version}\n", pkg_name], timeout=15)
             if r.returncode != 0:
                 return ""
-            evr = r.stdout.strip()
-            if evr.startswith("(none):") or evr.startswith("0:"):
-                evr = evr.split(":", 1)[1]
-            return evr
+            lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+            if not lines:
+                return ""
+            best = lines[0]
+            for cand in lines[1:]:
+                if _pkg_version_ge(family, cand, best):
+                    best = cand
+            return best
+        if family in ("rhel", "suse"):
+            r = _run_argv(["rpm", "-q", "--qf", "%{EPOCH}:%{VERSION}-%{RELEASE}\n", pkg_name], timeout=15)
+            if r.returncode != 0:
+                return ""
+            cleaned: list[str] = []
+            for raw_ln in r.stdout.splitlines():
+                evr = raw_ln.strip()
+                if not evr:
+                    continue
+                if evr.startswith("(none):") or evr.startswith("0:"):
+                    evr = evr.split(":", 1)[1]
+                cleaned.append(evr)
+            if not cleaned:
+                return ""
+            best = cleaned[0]
+            for cand in cleaned[1:]:
+                if _rpm_evr_ge(cand, best):
+                    best = cand
+            return best
         if family == "alpine":
             r = _run_argv(["apk", "info", "-e", "-v", pkg_name], timeout=15)
             out = r.stdout.strip()
@@ -699,7 +719,7 @@ def _pkg_version_ge(family: str, installed: str, minimum: str) -> bool:
     # Upstream advisories frequently omit packaging epochs (e.g. "3.0.7-27.el9_4.2" for RHEL "1:3.0.7-27.el9_4.2"
     # or "8.9p1-3ubuntu0.11" for Ubuntu "1:8.9p1-3ubuntu0.11"). Align missing epoch to the installed epoch so
     # an installed epoch > 0 never falsely satisfies an epoch-less minimum version (fail closed).
-    if family in ("ubuntu", "debian", "rhel", "suse") and ":" in installed and ":" not in minimum:
+    if family in ("ubuntu", "debian", "rhel", "suse", "arch") and ":" in installed and ":" not in minimum:
         inst_ep = installed.split(":", 1)[0].strip()
         if inst_ep.isdigit() and int(inst_ep) > 0:
             minimum = f"{inst_ep}:{minimum}"
@@ -826,6 +846,7 @@ def _exec_package_ensure_version(params: dict[str, Any], *, dry_run: bool) -> Pr
 
     try:
         pre_versions = {p: _cached_pkg_ver(family, p, force_refresh=True) for p in targets}
+        codep_added: list[str] = []
         pre_eval_pkgs = (
             [p for p in targets if p in set(min_ver_pkgs)]
             if (min_version and min_ver_pkgs)
@@ -918,7 +939,10 @@ def _exec_package_ensure_version(params: dict[str, Any], *, dry_run: bool) -> Pr
                         if codep not in pending_upgrade:
                             chk_cd = _run_argv(["rpm", "-q", codep], timeout=10)
                             if chk_cd.returncode == 0:
+                                if codep not in pre_versions:
+                                    pre_versions[codep] = _cached_pkg_ver(family, codep, force_refresh=True)
                                 pending_upgrade.append(codep)
+                                codep_added.append(codep)
                 if _LAST_DNF_META_TS > 0.0 and (now_mono - _LAST_DNF_META_TS) < _DNF_META_COOLDOWN_SEC:
                     argv = [mgr, "--setopt=metadata_expire=3600", "upgrade", "-y", *pending_upgrade]
                 else:
@@ -1000,6 +1024,11 @@ def _exec_package_ensure_version(params: dict[str, Any], *, dry_run: bool) -> Pr
             elif _is_pkg_installed(family, p):
                 verified_pkgs.append(p)
                 post_versions[p] = ""
+        for cp in codep_added:
+            if cp not in post_versions:
+                cp_pv = _cached_pkg_ver(family, cp, force_refresh=True)
+                if cp_pv:
+                    post_versions[cp] = cp_pv
         if not verified_pkgs:
             return PrimitiveExecutionResult(
                 ok=False,
@@ -1013,10 +1042,12 @@ def _exec_package_ensure_version(params: dict[str, Any], *, dry_run: bool) -> Pr
             if (min_version and min_ver_pkgs)
             else (verified_pkgs if min_version else [])
         )
+        rb_candidates = list(verified_pkgs) + [cp for cp in codep_added if cp not in verified_pkgs]
         changed = [p for p in verified_pkgs if post_versions.get(p) and post_versions.get(p) != pre_versions.get(p, "")]
+        rb_changed = [p for p in rb_candidates if post_versions.get(p) and post_versions.get(p) != pre_versions.get(p, "")]
         os_pkg_rollbacks: list[dict[str, Any]] = []
-        if changed:
-            pre_map = {p: str(pre_versions[p]) for p in changed if pre_versions.get(p)}
+        if rb_changed:
+            pre_map = {p: str(pre_versions[p]) for p in rb_changed if pre_versions.get(p)}
             if pre_map:
                 os_pkg_rollbacks.append({"kind": "os_package", "family": family, "packages": pre_map})
         if min_version and eval_pkgs:
@@ -1568,7 +1599,9 @@ def _exec_service_reload(params: dict[str, Any], *, dry_run: bool) -> PrimitiveE
         disabled: list[str] = []
         rb_records: list[dict[str, Any]] = []
         stop_errors: list[str] = []
+        has_init = False
         if shutil.which("systemctl"):
+            has_init = True
             for svc in clean_services:
                 was_active = _run_argv(["systemctl", "is-active", "--quiet", svc], timeout=10).returncode == 0
                 was_enabled = _run_argv(["systemctl", "is-enabled", "--quiet", svc], timeout=10).returncode == 0
@@ -1591,20 +1624,59 @@ def _exec_service_reload(params: dict[str, Any], *, dry_run: bool) -> PrimitiveE
                         "was_enabled": was_enabled,
                     })
         elif shutil.which("rc-service"):
+            has_init = True
+            rc_update_bin = shutil.which("rc-update")
             for svc in clean_services:
-                if _run_argv(["rc-service", svc, "status"], timeout=10).returncode == 0:
+                was_active = _run_argv(["rc-service", svc, "status"], timeout=10).returncode == 0
+                was_enabled = False
+                if rc_update_bin:
+                    chk_en = _run_argv([rc_update_bin, "show", "default"], timeout=10)
+                    was_enabled = chk_en.returncode == 0 and any(ln.strip().startswith(f"{svc} ") or ln.strip() == svc for ln in chk_en.stdout.splitlines())
+                if was_active:
                     r_stop = _run_argv(["rc-service", svc, "stop"], timeout=20)
+                    if r_stop.returncode == 0:
+                        stopped.append(svc)
+                    else:
+                        stop_errors.append(f"{svc}: {(r_stop.stderr or r_stop.stdout or f'rc={r_stop.returncode}').strip()[:160]}")
+                if was_enabled and rc_update_bin:
+                    r_dis = _run_argv([rc_update_bin, "del", svc, "default"], timeout=20)
+                    if r_dis.returncode == 0:
+                        disabled.append(svc)
+                    else:
+                        stop_errors.append(f"{svc}: rc-update del failed rc={r_dis.returncode}")
+                if was_active or was_enabled:
+                    rb_records.append({
+                        "kind": "service_state",
+                        "manager": "rc-service",
+                        "service": svc,
+                        "was_active": was_active,
+                        "was_enabled": was_enabled,
+                    })
+        elif shutil.which("service"):
+            has_init = True
+            for svc in clean_services:
+                was_active = _run_argv(["service", svc, "status"], timeout=10).returncode == 0
+                if was_active:
+                    r_stop = _run_argv(["service", svc, "stop"], timeout=20)
                     if r_stop.returncode == 0:
                         stopped.append(svc)
                         rb_records.append({
                             "kind": "service_state",
-                            "manager": "rc-service",
+                            "manager": "service",
                             "service": svc,
                             "was_active": True,
                             "was_enabled": False,
                         })
                     else:
                         stop_errors.append(f"{svc}: {(r_stop.stderr or r_stop.stdout or f'rc={r_stop.returncode}').strip()[:160]}")
+        if not has_init:
+            return PrimitiveExecutionResult(
+                ok=False,
+                primitive_type="service.reload",
+                summary=f"No supported init system available to stop/disable {clean_services}",
+                verified=False,
+                error="NO_INIT_SYSTEM",
+            )
         if stop_errors:
             return PrimitiveExecutionResult(
                 ok=False,
@@ -3195,7 +3267,8 @@ def _exec_proxy_install_guard(
                     f"map {arg_name} $exultia_redir_{p_suffix}_{var_slug} {{\n"
                     f"    default 0;\n"
                     + (f"{host_allow_rules}\n" if host_allow_rules else "")
-                    + '    "~*^https?://" 1;\n'
+                    + '    "~*^https?(?::|%3a)(?://|%2f%2f)" 1;\n'
+                    + '    "~*^(?://|%2f%2f)" 1;\n'
                     f"}}\n"
                 )
             map_block = (
@@ -3455,6 +3528,16 @@ def _exec_proxy_install_guard(
                     written_paths.append(lcfg)
                     inc_wired_count += 1
 
+    if proxy_kind == "nginx" and inc_wired_count == 0:
+        rollback_primitives(rollbacks)
+        return PrimitiveExecutionResult(
+            ok=False,
+            primitive_type="proxy.install_guard",
+            summary="No active nginx vhost/http include wired; refusing orphan guard",
+            verified=False,
+            error="NGINX_NO_INCLUDE_WIRED",
+        )
+
     # Validate proxy configuration and reload only when operating against the live host
     if root_override is None:
         if proxy_kind == "nginx" and shutil.which("nginx"):
@@ -3490,16 +3573,6 @@ def _exec_proxy_install_guard(
                 error=rel.error or "PROXY_RELOAD_FAILED",
             )
 
-    if proxy_kind == "nginx" and inc_wired_count == 0:
-        rollback_primitives(rollbacks)
-        return PrimitiveExecutionResult(
-            ok=False,
-            primitive_type="proxy.install_guard",
-            summary="No active nginx vhost/http include wired; refusing orphan guard",
-            verified=False,
-            error="NGINX_NO_INCLUDE_WIRED",
-        )
-
     return PrimitiveExecutionResult(
         ok=True,
         primitive_type="proxy.install_guard",
@@ -3512,6 +3585,25 @@ def _exec_proxy_install_guard(
 
 def rollback_primitives(rollback_records: list[dict[str, Any]]) -> tuple[bool, str]:
     errors: list[str] = []
+    services_to_reload: list[str] = []
+
+    def _queue_reload_for_path(posix_path: str) -> None:
+        if "/etc/ssh/sshd_config" in posix_path:
+            for s in ("sshd", "ssh"):
+                if s not in services_to_reload:
+                    services_to_reload.append(s)
+        elif "/etc/nginx/" in posix_path:
+            if "nginx" not in services_to_reload:
+                services_to_reload.append("nginx")
+        elif "/etc/apache2/" in posix_path or "/etc/httpd/" in posix_path:
+            for s in ("apache2", "httpd"):
+                if s not in services_to_reload:
+                    services_to_reload.append(s)
+        elif "/etc/php" in posix_path:
+            for s in ("php8.3-fpm", "php8.2-fpm", "php8.1-fpm", "php-fpm"):
+                if s not in services_to_reload:
+                    services_to_reload.append(s)
+
     for rec in reversed(rollback_records or []):
         kind = rec.get("kind")
         try:
@@ -3519,7 +3611,9 @@ def rollback_primitives(rollback_records: list[dict[str, Any]]) -> tuple[bool, s
                 target = Path(str(rec["path"]))
                 existed = bool(rec.get("existed"))
                 backup = rec.get("backup_path")
-                if existed and backup and Path(backup).exists():
+                if existed and (not backup or not Path(backup).exists()):
+                    errors.append(f"file:missing_backup:{target}")
+                elif existed and backup and Path(backup).exists():
                     target.parent.mkdir(parents=True, exist_ok=True)
                     data = Path(backup).read_bytes()
                     fd, tmp = tempfile.mkstemp(prefix=".exultia-rb-", dir=str(target.parent))
@@ -3549,8 +3643,7 @@ def rollback_primitives(rollback_records: list[dict[str, Any]]) -> tuple[bool, s
                         raise
                 elif not existed and target.exists():
                     target.unlink()
-                if "/etc/ssh/sshd_config.d/" in target.as_posix():
-                    _exec_service_reload({"services": ["sshd", "ssh"]}, dry_run=False)
+                _queue_reload_for_path(target.as_posix())
             elif kind == "fenced_block":
                 target = Path(str(rec["path"]))
                 f_beg = str(rec.get("fence_begin") or "")
@@ -3577,6 +3670,7 @@ def rollback_primitives(rollback_records: list[dict[str, Any]]) -> tuple[bool, s
                                 except OSError:
                                     pass
                             raise
+                        _queue_reload_for_path(target.as_posix())
             elif kind == "app_package":
                 lockfile = str(rec.get("lockfile") or "")
                 lock_bak = str(rec.get("lockfile_backup") or "")
@@ -3717,7 +3811,12 @@ def rollback_primitives(rollback_records: list[dict[str, Any]]) -> tuple[bool, s
                 elif not sysctl_bin:
                     errors.append(f"sysctl:rollback_unavailable:sysctl_missing:{key}")
                 else:
-                    _rb_p = _run_argv([sysctl_bin, "-w", f"{key}={val}"], timeout=10)
+                    sysctl_argv = (
+                        [sysctl_bin, f"{key}={val}"]
+                        if platform.system() == "FreeBSD"
+                        else [sysctl_bin, "-w", f"{key}={val}"]
+                    )
+                    _rb_p = _run_argv(sysctl_argv, timeout=10)
                     _out_low = ((_rb_p.stdout or "") + " " + (_rb_p.stderr or "")).lower()
                     if _rb_p.returncode != 0 or "cannot stat" in _out_low or "no such file" in _out_low or "unknown key" in _out_low:
                         errors.append(f"sysctl:rollback_failed:{key}:rc={_rb_p.returncode}")
@@ -3780,12 +3879,26 @@ def rollback_primitives(rollback_records: list[dict[str, Any]]) -> tuple[bool, s
                                 errors.append(f"service_state:start_failed:{svc}:rc={_rb_s.returncode}")
                 elif mgr == "rc-service":
                     rc_bin = shutil.which("rc-service")
+                    rc_update_bin = shutil.which("rc-update")
                     if not rc_bin:
                         errors.append(f"service_state:rollback_unavailable:rc-service_missing:{svc}")
+                    else:
+                        if rec.get("was_enabled") and rc_update_bin:
+                            _rb_e = _run_argv([rc_update_bin, "add", svc, "default"], timeout=15)
+                            if _rb_e.returncode != 0:
+                                errors.append(f"service_state:rc_enable_failed:{svc}:rc={_rb_e.returncode}")
+                        if rec.get("was_active"):
+                            _rb_s = _run_argv([rc_bin, svc, "start"], timeout=15)
+                            if _rb_s.returncode != 0:
+                                errors.append(f"service_state:rc_start_failed:{svc}:rc={_rb_s.returncode}")
+                elif mgr == "service":
+                    svc_bin = shutil.which("service")
+                    if not svc_bin:
+                        errors.append(f"service_state:rollback_unavailable:service_missing:{svc}")
                     elif rec.get("was_active"):
-                        _rb_s = _run_argv([rc_bin, svc, "start"], timeout=15)
+                        _rb_s = _run_argv([svc_bin, svc, "start"], timeout=15)
                         if _rb_s.returncode != 0:
-                            errors.append(f"service_state:rc_start_failed:{svc}:rc={_rb_s.returncode}")
+                            errors.append(f"service_state:start_failed:{svc}:rc={_rb_s.returncode}")
             elif kind in ("iptables_raw", "iptables_filter"):
                 ipt_bin = shutil.which("iptables")
                 del_args = rec.get("del_args")
@@ -3814,6 +3927,12 @@ def rollback_primitives(rollback_records: list[dict[str, Any]]) -> tuple[bool, s
                             pass
         except Exception as exc:
             errors.append(f"{kind}:{exc}")
+    if services_to_reload:
+        allowed_rb_svcs = [s for s in services_to_reload if s in ALLOWED_SERVICES]
+        if allowed_rb_svcs:
+            rel_res = _exec_service_reload({"services": allowed_rb_svcs}, dry_run=False)
+            if not rel_res.ok:
+                errors.append(f"service_reload:{rel_res.error or rel_res.summary}")
     if errors:
         return False, "; ".join(errors)
     return True, f"Rolled back {len(rollback_records)} primitive action(s)"

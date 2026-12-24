@@ -356,7 +356,7 @@ def build_tls_context() -> ssl.SSLContext:
         if (
             (os.environ.get("EXULTIA_CA_BUNDLE") or os.environ.get("EXULTIA_CA_CERT") or _RUNTIME_NETWORK_CONFIG.get("ca_bundle"))
             and hasattr(ssl, "VERIFY_X509_STRICT")
-            and os.environ.get("EXULTIA_ALLOW_LEGACY_CA_EXTENSIONS") == "1"
+            and is_legacy_ca_ext_allowed()
         ):
             ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
     return ctx
@@ -519,6 +519,27 @@ def is_test_mode() -> bool:
     return os.environ.get("KINETIC_TEST_MODE") == "1"
 
 
+def get_shim_path() -> str:
+    """Return EXULTIA_SHIM_PATH only outside frozen standalone binaries."""
+    if getattr(sys, "frozen", False):
+        return ""
+    return (os.environ.get("EXULTIA_SHIM_PATH") or "").strip()
+
+
+def is_legacy_ca_ext_allowed() -> bool:
+    """Return True only when legacy CA extension relaxation is opted in outside frozen binaries."""
+    if getattr(sys, "frozen", False):
+        return False
+    return os.environ.get("EXULTIA_ALLOW_LEGACY_CA_EXTENSIONS") == "1"
+
+
+def get_self_update_binary_override() -> str:
+    """Return EXULTIA_SELF_UPDATE_BINARY only outside frozen standalone binaries."""
+    if getattr(sys, "frozen", False):
+        return ""
+    return (os.environ.get("EXULTIA_SELF_UPDATE_BINARY") or "").strip()
+
+
 def clean_host_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     """Return a clean copy of os.environ safe for invoking host OS utilities."""
     env = os.environ.copy()
@@ -526,7 +547,7 @@ def clean_host_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         for var in _SENSITIVE_LOADER_VARS:
             env.pop(var, None)
 
-        shim_path = (env.get("EXULTIA_SHIM_PATH") or "").strip() if is_test_mode() else ""
+        shim_path = get_shim_path() if is_test_mode() else ""
         existing_parts = [p for p in (env.get("PATH") or "").split(":") if p]
         merged: List[str] = []
         if shim_path:
@@ -550,7 +571,12 @@ def resolve_host_binary(name: str, fallback_paths: Tuple[str, ...] = ()) -> Opti
     found = shutil.which(name, path=env.get("PATH"))
     if found:
         return found
-    for fp in fallback_paths:
+    eff_fallbacks = list(fallback_paths)
+    if name.lower() in ("powershell", "powershell.exe"):
+        ps_fb = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        if ps_fb not in eff_fallbacks:
+            eff_fallbacks.append(ps_fb)
+    for fp in eff_fallbacks:
         p = Path(fp)
         if p.exists() and os.access(p, os.X_OK):
             return str(p)

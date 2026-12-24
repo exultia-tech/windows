@@ -15,14 +15,15 @@ import time
 import signal
 import datetime
 import platform
+import urllib.error
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Union
 
 from . import __version__
-from .engine import KineticEngine, _is_custom_remote_http_url
+from .engine import KineticEngine, FeedIntegrityError, _is_custom_remote_http_url
 from .compliance_drift import ComplianceDriftManager, RevertResult
 from .evidence import ProbeSignal, summarize_probe_signals
-from .runtime_env import clean_host_env, is_test_mode, resolve_host_binary
+from .runtime_env import clean_host_env, get_shim_path, is_test_mode, resolve_host_binary
 from .self_update import handoff_to_updated_binary
 from .webhook import KineticWebhookListener
 
@@ -133,7 +134,8 @@ class KineticDaemon:
         self.host_role = host_role
         self.approve_gated_drift = approve_gated_drift
 
-        env_auto_upd = os.environ.get("EXULTIA_AUTO_UPDATE")
+        is_frozen = bool(getattr(sys, "frozen", False))
+        env_auto_upd = None if is_frozen else os.environ.get("EXULTIA_AUTO_UPDATE")
         if env_auto_upd is not None and str(env_auto_upd).strip() != "":
             self.auto_update = str(env_auto_upd).strip().lower() in ("1", "true", "yes", "on", "enabled")
         else:
@@ -146,6 +148,7 @@ class KineticDaemon:
         )
         self.last_self_update_result: Optional[Dict[str, Any]] = None
         self._pending_restart_binary: Optional[Path] = None
+        self._watchdog_checked_this_boot: bool = False
 
         # Initialize compliance drift manager
         self.drift_manager = ComplianceDriftManager(
@@ -449,6 +452,30 @@ class KineticDaemon:
                     if fail_closed_on_unassessable:
                         reasons.append(f"Canary probe unassessable (fail-closed): {un_msg}")
 
+            # Check systemd failed/active status across ALL inferred target services
+            if systemctl_bin and _Path("/run/systemd/system").is_dir():
+                for svc_unit in (target_services or []):
+                    su_clean = str(svc_unit).strip().lower()
+                    if not su_clean:
+                        continue
+                    try:
+                        pr_f = _sub.run([systemctl_bin, "is-failed", "--quiet", su_clean], capture_output=True, text=True, timeout=5, env=host_env)
+                        if pr_f.returncode == 0:
+                            err_su = f"Target service unit {su_clean} is in systemd failed state"
+                            reasons.append(err_su)
+                            signals[f"unit:{su_clean}"] = ProbeSignal.flagged(err_su, "failed")
+                        else:
+                            pr_a = _sub.run([systemctl_bin, "is-active", "--quiet", su_clean], capture_output=True, text=True, timeout=5, env=host_env)
+                            if pr_a.returncode == 0:
+                                signals[f"unit:{su_clean}"] = ProbeSignal.clean(f"{su_clean} active", "active")
+                            else:
+                                signals[f"unit:{su_clean}"] = ProbeSignal.not_applicable(f"{su_clean} not active/loaded")
+                    except Exception as exc:
+                        un_msg = f"systemctl unit check failed for {su_clean}: {exc}"
+                        signals[f"unit:{su_clean}"] = ProbeSignal.unassessable(un_msg)
+                        if fail_closed_on_unassessable:
+                            reasons.append(f"Canary probe unassessable (fail-closed): {un_msg}")
+
             # Check targeted services are still valid/active if installed & running
             for svc in (target_services or []):
                 s_clean = str(svc).strip().lower()
@@ -501,36 +528,77 @@ class KineticDaemon:
                             else:
                                 signals[f"service:{s_clean}"] = ProbeSignal.clean(f"{s_clean} config valid", 0)
                         except Exception as exc:
-                            signals[f"service:{s_clean}"] = ProbeSignal.unassessable(str(exc))
+                            un_msg = f"{s_clean} config probe exception: {exc}"
+                            signals[f"service:{s_clean}"] = ProbeSignal.unassessable(un_msg)
+                            if fail_closed_on_unassessable:
+                                reasons.append(f"Canary probe unassessable (fail-closed): {un_msg}")
+                    else:
+                        signals[f"service:{s_clean}"] = ProbeSignal.not_applicable(f"{s_clean} binary not present")
                 elif s_clean in ("postgresql", "postgres"):
-                    pg_bin = resolve_host_binary("pg_isready", ("/usr/bin/pg_isready", "/usr/local/bin/pg_isready"))
-                    if pg_bin:
+                    pg_running = False
+                    if systemctl_bin and _Path("/run/systemd/system").is_dir():
                         try:
-                            pr = _sub.run([pg_bin, "-t", "3"], capture_output=True, text=True, timeout=5, env=host_env)
-                            if pr.returncode != 0:
-                                err_pg = f"pg_isready failed (rc={pr.returncode}): {(pr.stderr or pr.stdout or '').strip()[:160]}"
-                                reasons.append(err_pg)
-                                signals["service:postgresql"] = ProbeSignal.flagged(err_pg, pr.returncode)
-                            else:
-                                signals["service:postgresql"] = ProbeSignal.clean("postgresql ready", 0)
-                        except Exception as exc:
-                            signals["service:postgresql"] = ProbeSignal.unassessable(str(exc))
+                            pg_svc_chk = _sub.run([systemctl_bin, "is-active", "--quiet", "postgresql"], capture_output=True, text=True, timeout=5, env=host_env)
+                            pg_running = (pg_svc_chk.returncode == 0)
+                        except Exception:
+                            pg_running = False
+                    if not pg_running and _Path("/var/run/postgresql").is_dir():
+                        pgrep_bin = resolve_host_binary("pgrep", ("/usr/bin/pgrep", "/bin/pgrep"))
+                        if pgrep_bin:
+                            try:
+                                pg_p = _sub.run([pgrep_bin, "-x", "postgres"], capture_output=True, text=True, timeout=5, env=host_env)
+                                pg_running = (pg_p.returncode == 0)
+                            except Exception:
+                                pg_running = False
+                    if not pg_running:
+                        signals["service:postgresql"] = ProbeSignal.not_applicable("Local PostgreSQL service not running")
+                    else:
+                        pg_bin = resolve_host_binary("pg_isready", ("/usr/bin/pg_isready", "/usr/local/bin/pg_isready"))
+                        if pg_bin:
+                            try:
+                                pr = _sub.run([pg_bin, "-t", "3"], capture_output=True, text=True, timeout=5, env=host_env)
+                                if pr.returncode != 0:
+                                    err_pg = f"pg_isready failed (rc={pr.returncode}): {(pr.stderr or pr.stdout or '').strip()[:160]}"
+                                    reasons.append(err_pg)
+                                    signals["service:postgresql"] = ProbeSignal.flagged(err_pg, pr.returncode)
+                                else:
+                                    signals["service:postgresql"] = ProbeSignal.clean("postgresql ready", 0)
+                            except Exception as exc:
+                                un_msg = f"pg_isready probe exception: {exc}"
+                                signals["service:postgresql"] = ProbeSignal.unassessable(un_msg)
+                                if fail_closed_on_unassessable:
+                                    reasons.append(f"Canary probe unassessable (fail-closed): {un_msg}")
+                        else:
+                            un_msg = "postgresql service active but pg_isready binary unavailable"
+                            signals["service:postgresql"] = ProbeSignal.unassessable(un_msg)
+                            if fail_closed_on_unassessable:
+                                reasons.append(f"Canary probe unassessable (fail-closed): {un_msg}")
 
             # Check kernel ring buffer for OOM killer / kernel oops / panic markers
             dmesg_bin = resolve_host_binary("dmesg", ("/bin/dmesg", "/usr/bin/dmesg"))
             if dmesg_bin:
                 try:
                     pr_dm = _sub.run([dmesg_bin, "--since=-2m"], capture_output=True, text=True, timeout=4, env=host_env)
-                    if pr_dm.returncode == 0 and pr_dm.stdout:
-                        low_dm = pr_dm.stdout.lower()
+                    if pr_dm.returncode == 0:
+                        low_dm = (pr_dm.stdout or "").lower()
                         if any(tok in low_dm for tok in ("out of memory: kill process", "killed process", "kernel panic", "kernel bug at")):
                             msg_dm = "Kernel ring buffer reported OOM/panic/BUG event in last 2m"
                             reasons.append(msg_dm)
                             signals["kernel_dmesg"] = ProbeSignal.flagged(msg_dm, True)
                         else:
                             signals["kernel_dmesg"] = ProbeSignal.clean("No recent kernel OOM/panic events", 0)
-                except Exception:
-                    pass
+                    else:
+                        un_msg = f"dmesg --since=-2m exited {pr_dm.returncode}: {(pr_dm.stderr or pr_dm.stdout or '').strip()[:120]}"
+                        signals["kernel_dmesg"] = ProbeSignal.unassessable(un_msg, pr_dm.returncode)
+                        if fail_closed_on_unassessable:
+                            reasons.append(f"Canary probe unassessable (fail-closed): {un_msg}")
+                except Exception as exc:
+                    un_msg = f"dmesg probe exception: {exc}"
+                    signals["kernel_dmesg"] = ProbeSignal.unassessable(un_msg)
+                    if fail_closed_on_unassessable:
+                        reasons.append(f"Canary probe unassessable (fail-closed): {un_msg}")
+            else:
+                signals["kernel_dmesg"] = ProbeSignal.not_applicable("dmesg binary not installed")
 
         elif is_live_posix and _plat.system() == "FreeBSD":
             if _Path("/etc/pf.conf").is_file() and _Path("/sbin/pfctl").exists():
@@ -690,6 +758,7 @@ class KineticDaemon:
                 token=self.token,
                 prefetched_patches=reusable_patches,
                 host_inventory=host_inventory,
+                tech_filter=self.tech_filter,
             )
             self.last_fullauto_summary = fa_res
             patch_summary = fa_res.get("patch_summary", {
@@ -770,6 +839,7 @@ class KineticDaemon:
             token=self.token,
             prefetched_patches=reusable_patches,
             host_inventory=host_inventory,
+            tech_filter=self.tech_filter,
         )
         if can_throttle_vn and eff_vendor_native:
             vn_res = summary.get("vendor_native_result") or {}
@@ -848,7 +918,9 @@ class KineticDaemon:
 
         # 0a. Continuous Zero-Trust Self-Update check & boot watchdog (default ON)
         self._pending_restart_binary = None
-        if not self.dry_run:
+        is_frozen = bool(getattr(sys, "frozen", False))
+        if not self.dry_run and not self._watchdog_checked_this_boot:
+            self._watchdog_checked_this_boot = True
             try:
                 rb_info = self._self_updater.check_boot_watchdog()
                 if rb_info and rb_info.get("rolled_back"):
@@ -857,16 +929,20 @@ class KineticDaemon:
                         f"(v{rb_info.get('restored_version')}) after repeated unconfirmed boots of "
                         f"v{rb_info.get('from_version')}.\n"
                     )
+                    restored_bin = rb_info.get("binary_path") or rb_info.get("restored_path") or getattr(self._self_updater, "binary_path", None)
+                    if restored_bin:
+                        self._pending_restart_binary = Path(str(restored_bin))
+                        return 0
             except Exception as e:
                 sys.stderr.write(f"[Kinetic Daemon Warning] Self-update boot watchdog warning: {e}\n")
 
         allow_self_update_run = (
             self.auto_update
             and not self.dry_run
-            and os.environ.get("EXULTIA_SELF_UPDATE_REEXEC") != "1"
+            and (is_frozen or os.environ.get("EXULTIA_SELF_UPDATE_REEXEC") != "1")
             and (
                 not is_test_mode()
-                or os.environ.get("EXULTIA_SELF_UPDATE_TEST") == "1"
+                or (not is_frozen and os.environ.get("EXULTIA_SELF_UPDATE_TEST") == "1")
             )
         )
         if allow_self_update_run:
@@ -889,16 +965,17 @@ class KineticDaemon:
         # 0b. Enforce continuous fleet entitlement downgrade on expired license keys
         if not self.dry_run and not is_test_mode() and hasattr(self.engine, "verify_commercial_entitlement"):
             try:
-                if self.fullauto or self.ring not in ("canary", "0", "all", "standard", "prod"):
+                if self.fullauto or int(self.ring or 0) != 0:
                     ent_ok, _ent_meta, ent_msg = self.engine.verify_commercial_entitlement(require_fleet_tier=True)
                     if not ent_ok:
                         if self.fullauto:
                             sys.stderr.write(f"[Exultia License Gate] Disabling fullauto mode (entitlement invalid): {ent_msg}\n")
                             self.fullauto = False
-                        self.ring = "standard"
+                        self.ring = 0
             except Exception as exc:
                 sys.stderr.write(f"[Exultia License Gate] Entitlement check failed ({exc}); clamping fullauto off.\n")
                 self.fullauto = False
+                self.ring = 0
 
         print(f"\n[Kinetic Daemon] Starting sync cycle (Ring {self.ring}) from {self.feed_url}...")
         self.engine._defer_cbom_sync = True
@@ -913,6 +990,8 @@ class KineticDaemon:
         klp_guards_new = 0
         klp_verified_active = 0
         klp_guards_active = 0
+        _fatal_cycle_error = False
+        _transient_network_error = False
         try:
             # 0. Reconcile any PENDING_REBOOT kernel/core patches whose host has since rebooted
             if not self.dry_run:
@@ -943,7 +1022,7 @@ class KineticDaemon:
                 and current_time is None
                 and not is_mocked_fetch
                 and not is_test_mode()
-                and os.environ.get("EXULTIA_FORCE_SYNC") != "1"
+                and (is_frozen or os.environ.get("EXULTIA_FORCE_SYNC") != "1")
             )
             skip_feed_poll = False
             if can_throttle_feed and feed_state_file.is_file():
@@ -1027,7 +1106,7 @@ class KineticDaemon:
                         evaluable_hotfixes = non_abstained
 
                     if (
-                        not os.environ.get("EXULTIA_SHIM_PATH")
+                        not get_shim_path()
                         and hasattr(self.engine, "probe_host_inventory")
                         and hasattr(self.engine, "classify_patch_applicability")
                     ):
@@ -1121,9 +1200,16 @@ class KineticDaemon:
                                         persistent_units = set(breached_units) & set(post_rb_failed)
                                         if persistent_units:
                                             canary_baseline.setdefault("failed_units", set()).update(persistent_units)
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+                _transient_network_error = True
+                sys.stderr.write(f"[Kinetic Daemon Warning] Transient network error during feed sync: {e}\n")
             except Exception as e:
-                _fatal_cycle_error = True
-                sys.stderr.write(f"[Kinetic Daemon Warning] Feed sync warning: {e}\n")
+                if isinstance(e, OSError) and not isinstance(e, (FeedIntegrityError, PermissionError)):
+                    _transient_network_error = True
+                    sys.stderr.write(f"[Kinetic Daemon Warning] Transient I/O error during feed sync: {e}\n")
+                else:
+                    _fatal_cycle_error = True
+                    sys.stderr.write(f"[Kinetic Daemon Warning] Feed sync warning: {e}\n")
 
             # 3. Execute OS Patch Management (Staging + Vendor Native + Non-Reboot + Deferred Disruptive / FullAuto)
             try:
@@ -1187,11 +1273,12 @@ class KineticDaemon:
                 f"[Kinetic Daemon] Cycle complete. Applied {applied_count} hotfixes{attempted_suffix}{klp_str} | "
                 f"Applied {os_patch_applied} OS patches | Reconciled {drift_reverted_count} drifted controls."
             )
-        if not self.dry_run and not locals().get("_fatal_cycle_error", False):
+        if not self.dry_run and not _fatal_cycle_error:
             try:
                 confirmed = self._self_updater.confirm_healthy_boot()
                 if confirmed:
-                    os.environ.pop("EXULTIA_SELF_UPDATE_REEXEC", None)
+                    if not is_frozen:
+                        os.environ.pop("EXULTIA_SELF_UPDATE_REEXEC", None)
                     print(
                         f"[Kinetic Daemon] Confirmed healthy boot of Exultia v{confirmed.get('to_version')} "
                         f"(upgraded from v{confirmed.get('from_version')})."
@@ -1213,8 +1300,17 @@ class KineticDaemon:
         """
         lic_meta = self.engine.get_license_metadata()
         custom_feed = _is_custom_remote_http_url(self.feed_url)
+        custom_argent = bool(self.argent_feed_url and _is_custom_remote_http_url(self.argent_feed_url))
+        sec_sources = (
+            self.secondary_feed
+            if isinstance(self.secondary_feed, list)
+            else ([s.strip() for s in str(self.secondary_feed or "").split(",") if s.strip()] if self.secondary_feed else [])
+        )
+        custom_secondary = [s for s in sec_sources if _is_custom_remote_http_url(s)]
         _, resolved_mirrors = self.engine._resolve_mirror_settings(self.feed_url)
         custom_mirrors = [m for m in resolved_mirrors if _is_custom_remote_http_url(m)]
+        updater_mirrors = list(getattr(self._self_updater, "mirror_urls", None) or [])
+        custom_updater_mirrors = [m for m in updater_mirrors if _is_custom_remote_http_url(m)]
         non_loopback_webhook = bool(
             self.webhook_listen and not KineticWebhookListener._is_loopback_host(self.webhook_host)
         )
@@ -1222,7 +1318,14 @@ class KineticDaemon:
         multi_ring_fleet = int(self.ring or 0) > 0 or bool(self.fullauto)
 
         needs_commercial_key = bool(
-            custom_feed or custom_mirrors or non_loopback_webhook or high_freq_fleet_poll or multi_ring_fleet
+            custom_feed
+            or custom_argent
+            or custom_secondary
+            or custom_mirrors
+            or custom_updater_mirrors
+            or non_loopback_webhook
+            or high_freq_fleet_poll
+            or multi_ring_fleet
         )
         if not needs_commercial_key or self.dry_run:
             return lic_meta
@@ -1250,6 +1353,17 @@ class KineticDaemon:
                 self.interval = 14400
             if custom_feed:
                 self.feed_url = "https://exultia.tech/api/demo/patches/feed"
+            if custom_argent:
+                self.argent_feed_url = "https://exultia.tech/api/demo/patches/feed"
+            if custom_secondary:
+                kept_sec = [s for s in sec_sources if not _is_custom_remote_http_url(s)]
+                self.secondary_feed = kept_sec or None
+            if custom_updater_mirrors:
+                kept_up = [m for m in updater_mirrors if not _is_custom_remote_http_url(m)]
+                self._self_updater.mirror_urls = kept_up or ["https://download.exultia.tech/releases"]
+            if multi_ring_fleet:
+                self.ring = 0
+                self.fullauto = False
             return ent_meta
 
         raise PermissionError(f"[Exultia License Gate] {ent_msg}")

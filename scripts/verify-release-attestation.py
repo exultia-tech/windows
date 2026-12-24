@@ -2,7 +2,7 @@
 """
 Independent verifier for Exultia SLSA Build Level 2 / In-Toto DSSE release attestations.
 
-Uses only Python stdlib + `cryptography` (or system `openssl`) — zero Exultia code imported.
+Uses only Python stdlib + `cryptography` — zero Exultia code imported.
 Verifies:
   1. `SHA256SUMS.txt` on https://exultia.tech (or https://mirror.exultia.tech).
   2. `key_delegation.json` signature against the pinned Root Ed25519 key (`exultia-root-v1`).

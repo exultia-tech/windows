@@ -66,8 +66,12 @@ def _safe_run(argv: List[str], timeout: int = 5) -> Tuple[int, str, str]:
         return 127, "", str(exc)
 
 
+_CACHED_BOOT_ID: Optional[str] = None
+
+
 def get_boot_id() -> str:
     """Returns a stable identifier for the current OS boot session when available."""
+    global _CACHED_BOOT_ID
     sys_name = platform.system()
     if sys_name == "Linux":
         p = Path("/proc/sys/kernel/random/boot_id")
@@ -84,16 +88,20 @@ def get_boot_id() -> str:
         if rc == 0 and out:
             return hashlib.sha256(out.encode("utf-8")).hexdigest()[:32]
     elif sys_name == "Windows":
-        ps_bin = resolve_host_binary("powershell")
+        if _CACHED_BOOT_ID is not None:
+            return _CACHED_BOOT_ID
+        ps_bin = resolve_host_binary("powershell", (r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",))
         if ps_bin:
             rc, out, _ = _safe_run(
                 [ps_bin, "-NoProfile", "-Command", "try { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o') } catch { '' }"],
                 timeout=4,
             )
             if rc == 0 and out.strip():
-                return f"win-{hashlib.sha256(out.strip().encode('utf-8')).hexdigest()[:16]}"
+                _CACHED_BOOT_ID = f"win-{hashlib.sha256(out.strip().encode('utf-8')).hexdigest()[:16]}"
+                return _CACHED_BOOT_ID
         comp = os.environ.get("COMPUTERNAME") or platform.node() or "winhost"
-        return f"win-host-{hashlib.sha256(comp.encode('utf-8')).hexdigest()[:16]}"
+        _CACHED_BOOT_ID = f"win-host-{hashlib.sha256(comp.encode('utf-8')).hexdigest()[:16]}"
+        return _CACHED_BOOT_ID
 
     node_fallback = platform.node() or "unknown-host"
     return f"host-{hashlib.sha256(node_fallback.encode('utf-8')).hexdigest()[:16]}"
@@ -325,6 +333,45 @@ class HashChainedEventLog:
                 continue
         return 0, GENESIS_CHAIN_DIGEST
 
+    def _load_and_validate_anchors(self) -> Tuple[bool, List[Tuple[Path, int, str]], Optional[str], int]:
+        anchors: List[Tuple[Path, int, str]] = []
+        seen_by_seq: Dict[int, Tuple[Path, str]] = {}
+        for anc_p in (self.anchor_path, self.secondary_anchor_path):
+            if not anc_p.is_file():
+                continue
+            try:
+                anc = json.loads(anc_p.read_text(encoding="utf-8"))
+            except Exception as exc:
+                return False, [], f"Corrupt eventlog anchor file {anc_p.name}: {exc}", 1
+            if not isinstance(anc, dict):
+                return False, [], f"Malformed eventlog anchor file {anc_p.name}", 1
+            try:
+                c_seq = int(anc.get("seq") or 0)
+            except (TypeError, ValueError):
+                return False, [], f"Invalid seq in eventlog anchor file {anc_p.name}", 1
+            c_dig = str(anc.get("chain_digest") or "").strip().lower()
+            if c_seq < 0:
+                return False, [], f"Negative seq in eventlog anchor file {anc_p.name}", 1
+            if c_seq > 0 and not _HEX64_RE.fullmatch(c_dig):
+                return (
+                    False,
+                    [],
+                    f"Eventlog anchor {anc_p.name} has seq={c_seq} with missing or malformed chain_digest",
+                    c_seq,
+                )
+            if c_seq > 0:
+                if c_seq in seen_by_seq and seen_by_seq[c_seq][1] != c_dig:
+                    other_p = seen_by_seq[c_seq][0]
+                    return (
+                        False,
+                        [],
+                        f"Eventlog anchors disagree at seq={c_seq} ({other_p.name} vs {anc_p.name})",
+                        c_seq,
+                    )
+                seen_by_seq[c_seq] = (anc_p, c_dig)
+                anchors.append((anc_p, c_seq, c_dig))
+        return True, anchors, None, 0
+
     def append_event(
         self,
         action: str,
@@ -345,7 +392,27 @@ class HashChainedEventLog:
                 if fcntl is not None:
                     fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
                 try:
+                    anc_ok, anchors, anc_err, _ = self._load_and_validate_anchors()
+                    if not anc_ok:
+                        raise RuntimeError(f"Eventlog anchor integrity check failed before append: {anc_err}")
                     prev_seq, prev_digest = self._read_tail_state()
+                    if anchors:
+                        max_anc_seq = max(a[1] for a in anchors)
+                        max_anc_digest = next(a[2] for a in anchors if a[1] == max_anc_seq)
+                        if not self.log_path.exists() or prev_seq < max_anc_seq:
+                            raise RuntimeError(
+                                f"Eventlog missing/truncated relative to anchor (anchor seq={max_anc_seq}, log tail seq={prev_seq}); refusing to overwrite anchors"
+                            )
+                        if prev_seq == max_anc_seq and prev_digest.lower() != max_anc_digest:
+                            raise RuntimeError(
+                                f"Eventlog tail digest mismatch at anchored seq={max_anc_seq}; refusing to overwrite anchors"
+                            )
+                        if prev_seq > max_anc_seq or len({a[1] for a in anchors}) > 1:
+                            chk = self._verify_chain_with_anchors(anchors)
+                            if not chk.get("intact"):
+                                raise RuntimeError(
+                                    f"Eventlog chain failed anchor verification before append: {chk.get('error')}"
+                                )
                     seq = prev_seq + 1
 
                     event_measurement = hashlib.sha256(
@@ -425,21 +492,9 @@ class HashChainedEventLog:
                     if fcntl is not None:
                         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
-    def verify_chain(self) -> Dict[str, Any]:
-        anchor_seq = 0
-        anchor_digest = ""
-        for anc_p in (self.anchor_path, self.secondary_anchor_path):
-            if anc_p.is_file():
-                try:
-                    anc = json.loads(anc_p.read_text(encoding="utf-8"))
-                    if isinstance(anc, dict):
-                        c_seq = int(anc.get("seq") or 0)
-                        c_dig = str(anc.get("chain_digest") or "")
-                        if c_seq > anchor_seq:
-                            anchor_seq = c_seq
-                            anchor_digest = c_dig
-                except Exception:
-                    pass
+    def _verify_chain_with_anchors(self, anchors: List[Tuple[Path, int, str]]) -> Dict[str, Any]:
+        anchor_seq = max((a[1] for a in anchors), default=0)
+        watched_seqs = {a[1] for a in anchors}
         if not self.log_path.exists():
             if anchor_seq > 0:
                 return {
@@ -460,7 +515,7 @@ class HashChainedEventLog:
         prev_digest = GENESIS_CHAIN_DIGEST
         expected_seq = 1
         entries = 0
-        observed_at_anchor_seq: Optional[str] = None
+        observed_by_seq: Dict[int, str] = {}
         try:
             with open(self.log_path, "r", encoding="utf-8", errors="replace") as f:
                 for raw_line in f:
@@ -552,8 +607,8 @@ class HashChainedEventLog:
                         }
 
                     prev_digest = expected_chain
-                    if anchor_seq > 0 and seq == anchor_seq:
-                        observed_at_anchor_seq = prev_digest
+                    if seq in watched_seqs:
+                        observed_by_seq[seq] = prev_digest
                     expected_seq += 1
                     entries += 1
         except OSError as exc:
@@ -565,17 +620,15 @@ class HashChainedEventLog:
                 "error": str(exc),
             }
 
-        if anchor_seq > 0 and (
-            entries < anchor_seq
-            or (anchor_digest and observed_at_anchor_seq != anchor_digest)
-        ):
-            return {
-                "intact": False,
-                "entries": entries,
-                "chain_head": prev_digest,
-                "broken_at_seq": anchor_seq if entries >= anchor_seq else entries + 1,
-                "error": f"Eventlog truncated/rewritten (anchored at seq {anchor_seq}, found {entries})",
-            }
+        for anc_p, a_seq, a_dig in anchors:
+            if entries < a_seq or observed_by_seq.get(a_seq) != a_dig:
+                return {
+                    "intact": False,
+                    "entries": entries,
+                    "chain_head": prev_digest,
+                    "broken_at_seq": a_seq if entries >= a_seq else entries + 1,
+                    "error": f"Eventlog truncated/rewritten relative to {anc_p.name} (anchored at seq {a_seq}, found {entries})",
+                }
 
         return {
             "intact": True,
@@ -584,6 +637,18 @@ class HashChainedEventLog:
             "broken_at_seq": None,
             "error": None,
         }
+
+    def verify_chain(self) -> Dict[str, Any]:
+        anc_ok, anchors, anc_err, broken_seq = self._load_and_validate_anchors()
+        if not anc_ok:
+            return {
+                "intact": False,
+                "entries": 0,
+                "chain_head": GENESIS_CHAIN_DIGEST,
+                "broken_at_seq": broken_seq or 1,
+                "error": anc_err,
+            }
+        return self._verify_chain_with_anchors(anchors)
 
 
 def ensure_host_attestation_key(state_dir: Union[str, Path]) -> Tuple[str, str]:
@@ -686,9 +751,18 @@ def generate_host_attestation(
         except OSError:
             cbom_sha256 = None
 
+    pcr_clean = str(live_pcr or "").strip().lower()
+    has_verified_quote = bool(
+        isinstance(tpm_quote_doc, dict)
+        and tpm_quote_doc.get("ok") is True
+        and str(tpm_quote_doc.get("message_b64") or "").strip()
+        and str(tpm_quote_doc.get("signature_b64") or "").strip()
+    )
     has_hw_tpm = bool(
-        tpm_quote_doc
-        or (live_pcr and str(live_pcr).strip().lower() != ("0" * 64))
+        tpm_caps.get("tpm_present") is True
+        and _HEX64_RE.fullmatch(pcr_clean)
+        and pcr_clean != ("0" * 64)
+        and has_verified_quote
     )
     if has_hw_tpm:
         trust_tier = "hardware_tpm_pcr"
@@ -770,7 +844,12 @@ def verify_host_attestation(
     if expected_nonce is not None and str(payload.get("nonce") or "") != str(expected_nonce):
         return False, {"verified": False, "error": "Attestation freshness nonce mismatch"}
 
-    if payload.get("trust_tier") == "hardware_tpm_pcr":
+    allowed_trust_tiers = ("hardware_tpm_pcr", "software_hash_chain_ed25519")
+    trust_tier = payload.get("trust_tier")
+    if trust_tier not in allowed_trust_tiers:
+        return False, {"verified": False, "error": f"Unsupported or untrusted trust_tier: {trust_tier!r}"}
+
+    if trust_tier == "hardware_tpm_pcr":
         tpm_info = payload.get("tpm") or {}
         pcr_val = str(tpm_info.get("pcr_sha256") or "").strip().lower()
         if (
@@ -780,8 +859,13 @@ def verify_host_attestation(
         ):
             return False, {"verified": False, "error": "hardware_tpm_pcr trust tier requires tpm_present=True and non-zero 64-hex pcr_sha256"}
         q_doc = tpm_info.get("quote")
-        if q_doc is not None and (not isinstance(q_doc, dict) or q_doc.get("ok") is not True):
-            return False, {"verified": False, "error": "hardware_tpm_pcr quote block is present but not verified (ok!=True)"}
+        if (
+            not isinstance(q_doc, dict)
+            or q_doc.get("ok") is not True
+            or not str(q_doc.get("message_b64") or "").strip()
+            or not str(q_doc.get("signature_b64") or "").strip()
+        ):
+            return False, {"verified": False, "error": "hardware_tpm_pcr trust tier requires verified TPM quote (ok=True, message_b64, signature_b64)"}
 
     ev_info = payload.get("eventlog") or {}
     if not ev_info.get("intact", False):

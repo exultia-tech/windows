@@ -361,7 +361,12 @@ class PlatformAdapter:
         """Returns (live_val, persistent_val, eff_key)."""
         eff_key, _ = self.translate_sysctl(key, "")
         persistent_val: Optional[str] = None
-        conf_paths = [self.sysctl_conf_path, "/etc/sysctl.d/99-zz-exultia-drift.conf", "/etc/sysctl.d/99-exultia-drift.conf", "/etc/sysctl.conf"]
+        conf_paths = [
+            self.sysctl_conf_path,
+            "/etc/sysctl.d/99-zz-exultia-drift.conf",
+            "/etc/sysctl.conf",
+            "/etc/sysctl.d/99-exultia-drift.conf",
+        ]
         seen_paths: List[str] = []
         for cp in conf_paths:
             if cp not in seen_paths:
@@ -389,6 +394,8 @@ class PlatformAdapter:
         return (live_val, persistent_val, eff_key)
 
     def write_sysctl(self, key: str, desired: str, dry_run: bool = False) -> Tuple[bool, str]:
+        if self.os_family == "windows":
+            return (False, f"UNSUPPORTED_ON_WINDOWS: sysctl {key} is not supported on Windows")
         eff_key, eff_val = self.translate_sysctl(key, desired)
         if dry_run:
             return (True, f"[DRY-RUN] Enforce sysctl {eff_key}={eff_val}")
@@ -434,6 +441,8 @@ class PlatformAdapter:
         return None
 
     def reload_service(self, candidates: Tuple[str, ...] | List[str]) -> Tuple[bool, str]:
+        if self.os_family == "windows":
+            return (False, f"UNSUPPORTED_ON_WINDOWS: POSIX service reload is not supported on Windows ({list(candidates)})")
         if not self.is_live_posix:
             return (True, "Skipped service reload in custom_root/offline mode")
         active = self.is_service_active(candidates)
@@ -475,6 +484,8 @@ class PlatformAdapter:
         return (False, f"Unable to enable/start any of {list(candidates)}")
 
     def disable_and_stop_service(self, svc: str) -> Tuple[bool, str]:
+        if self.os_family == "windows":
+            return (False, f"UNSUPPORTED_ON_WINDOWS: POSIX service disable is not supported on Windows ({svc})")
         if not self.is_live_posix:
             return (True, f"Skipped service disable for {svc} in custom_root/offline mode")
         if self.service_manager == "systemd":
@@ -493,6 +504,8 @@ class PlatformAdapter:
         return (False, f"Failed to disable {svc}")
 
     def validate_sshd(self) -> Tuple[bool, str]:
+        if self.os_family == "windows":
+            return (False, "UNSUPPORTED_ON_WINDOWS: sshd -t validation is not supported on Windows")
         if not self.is_live_posix:
             return (True, "sshd syntax assumed valid in custom_root")
         self.resolve_path("/run/sshd").mkdir(parents=True, exist_ok=True)
@@ -504,13 +517,11 @@ class PlatformAdapter:
         return (False, f"sshd -t failed: {(res[2] or res[1]).strip()[:180]}")
 
     def validate_sudoers(self, target_file: str) -> Tuple[bool, str]:
+        if self.os_family == "windows":
+            return (False, "UNSUPPORTED_ON_WINDOWS: sudoers validation is not supported on Windows")
         resolved = self.resolve_path(target_file)
         if not self.is_live_posix:
-            # Structural sanity check even in offline custom_root tests
-            text = resolved.read_text(encoding="utf-8", errors="replace") if resolved.exists() else ""
-            if "INVALID_SUDOERS_SYNTAX" in text:
-                return (False, "Syntax validation failed on sudoers content")
-            return (True, "Offline sudoers validation passed")
+            return (True, "Offline structural sudoers check skipped (visudo unavailable in custom_root)")
         res = self.run_cmd(["visudo", "-cf", str(resolved)], timeout=5)
         if res is None:
             return (True, "visudo binary not installed")
@@ -523,6 +534,8 @@ class PlatformAdapter:
         services: List[str],
         previously_active: Optional[str] = None,
     ) -> Tuple[bool, str]:
+        if self.os_family == "windows":
+            return (False, f"UNSUPPORTED_ON_WINDOWS: POSIX service health check is not supported on Windows ({services})")
         if not services or not self.is_live_posix:
             return (True, "No protected services impacted")
         active = self.is_service_active(services)

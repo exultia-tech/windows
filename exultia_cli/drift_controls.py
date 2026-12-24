@@ -2939,7 +2939,11 @@ def _rem_std_070(adapter: PlatformAdapter, _policy: DriftPolicyInputs, dry_run: 
     if adapter.mac_backend == "selinux":
         adapter.run_cmd(["setenforce", "1"], timeout=5)
         cfg = adapter.read_text_safe("/etc/selinux/config") or "SELINUXTYPE=targeted\n"
-        atomic_write_text(adapter.resolve_path("/etc/selinux/config"), re.sub(r"(?im)^SELINUX\s*=.*$", "SELINUX=enforcing", cfg))
+        if re.search(r"(?im)^SELINUX\s*=", cfg):
+            new_cfg = re.sub(r"(?im)^SELINUX\s*=.*$", "SELINUX=enforcing", cfg)
+        else:
+            new_cfg = cfg.rstrip("\n") + "\nSELINUX=enforcing\n"
+        atomic_write_text(adapter.resolve_path("/etc/selinux/config"), new_cfg)
         return (True, "Set SELinux to Enforcing", ["/etc/selinux/config"])
     ok, msg = adapter.start_and_enable_service(["apparmor"])
     return (ok, msg, [])
@@ -3266,23 +3270,6 @@ def _chk_std_078(adapter: PlatformAdapter, _policy: DriftPolicyInputs) -> Tuple[
     return (ControlState.COMPLIANT, "no exposed plaintext credentials or permissive kubeconfigs", "compliant", {})
 
 
-def _rem_std_078(adapter: PlatformAdapter, _policy: DriftPolicyInputs, dry_run: bool) -> Tuple[bool, str, List[str]]:
-    secrets, kcs = _find_credential_exposure(adapter)
-    if dry_run:
-        return (True, "[DRY-RUN] Restrict kubeconfig to 0600 and quarantine exposed plaintext credentials", [])
-    mods: List[str] = []
-    for kc in kcs:
-        if (kc.stat().st_mode & 0o077) != 0:
-            kc.chmod(0o600)
-            mods.append(str(kc))
-    for sp in secrets:
-        # Never leak secret contents; replace with secret-store placeholder and lock mode 0600
-        sp.chmod(0o600)
-        atomic_write_text(sp, "", default_mode=0o600, preserve_mode=False)
-        mods.append(str(sp))
-    return (True, f"Restricted kubeconfigs and cleared {len(secrets)} exposed credential file(s) pending secret-store rotation", mods)
-
-
 # ==============================================================================
 # CONTROL HANDLER REGISTRY (ALL 78 CANONICAL CONTROLS)
 # ==============================================================================
@@ -3295,7 +3282,7 @@ CONTROL_HANDLERS: Dict[str, Tuple[ApplicabilityFn, CheckFn, Optional[RemediateFn
     "STD-005": (_always_applicable, lambda a, p: _chk_std_005_or_006(a, p, is_cfg_mgmt=True), lambda a, p, d: _rem_std_005_or_006(a, p, d, is_cfg_mgmt=True), []),
     "STD-006": (_always_applicable, lambda a, p: _chk_std_005_or_006(a, p, is_cfg_mgmt=False), lambda a, p, d: _rem_std_005_or_006(a, p, d, is_cfg_mgmt=False), []),
     "STD-007": (_always_applicable, _chk_std_007, _rem_std_007, ["/var/lib/exultia/time_sync_status.json"]),
-    "STD-008": (_posix_applicable, _chk_std_008, _rem_std_008, []),
+    "STD-008": (_posix_applicable, _chk_std_008, _rem_std_008, ["/etc/chrony.conf", "/etc/chrony/chrony.conf", "/etc/systemd/timesyncd.conf", "/etc/ntp.conf"]),
     "STD-009": (_posix_applicable, _chk_std_009, _rem_std_009, ["/var/lib/exultia/logging_stack_status.json"]),
     "STD-010": (_app_std_010, _chk_std_010, _rem_std_010, ["/etc/rsyslog.d/99-exultia-forward.conf"]),
     "STD-011": (_always_applicable, _chk_std_011, _rem_std_011, ["/etc/audit/rules.d/99-exultia-baseline.rules"]),
@@ -3347,7 +3334,7 @@ CONTROL_HANDLERS: Dict[str, Tuple[ApplicabilityFn, CheckFn, Optional[RemediateFn
     "STD-057": (_always_applicable, _chk_std_057, _rem_std_057, ["/etc/exultia/firewall-policy.conf"]),
     "STD-058": (_always_applicable, _chk_std_058, _rem_std_058, ["/etc/inetd.conf"]),
     "STD-059": (_posix_applicable, _chk_std_059, _rem_std_059, ["/etc/nsswitch.conf"]),
-    "STD-060": (_posix_applicable, _chk_std_060, _rem_std_060, []),
+    "STD-060": (_posix_applicable, _chk_std_060, _rem_std_060, [".rhosts", "/etc/hosts.equiv", "/etc/hosts.lpd"]),
     "STD-061": (_posix_applicable, _chk_std_061, _rem_std_061, ["/var/lib/exultia/net_interfaces.json"]),
     "STD-062": (_app_std_062, lambda a, p: _check_sysctl_set(a, {"net.ipv4.ip_forward": "0"}), lambda a, p, d: _rem_sysctl_set(a, {"net.ipv4.ip_forward": "0"}, d), ["/etc/sysctl.d/99-zz-exultia-drift.conf"]),
     "STD-063": (_posix_applicable, lambda a, p: _check_sysctl_set(a, {"net.ipv4.conf.all.accept_source_route": "0", "net.ipv4.conf.all.accept_redirects": "0", "net.ipv4.conf.all.send_redirects": "0"}), lambda a, p, d: _rem_sysctl_set(a, {"net.ipv4.conf.all.accept_source_route": "0", "net.ipv4.conf.all.accept_redirects": "0", "net.ipv4.conf.all.send_redirects": "0"}, d), ["/etc/sysctl.d/99-zz-exultia-drift.conf"]),
@@ -3654,7 +3641,19 @@ def remediate_control(
         )
 
     # Validation, protected service check, or post-fix re-check failed -> atomic rollback!
-    rb_restored = bool(adapter.restore_backup(backup))
+    rb_restored = bool(adapter.restore_backup(backup)) if backup else False
+    if snapshot_engine and snap_id and hasattr(snapshot_engine, "get_snapshots") and hasattr(snapshot_engine, "save_snapshots"):
+        try:
+            all_snaps = snapshot_engine.get_snapshots()
+            changed = False
+            for s in all_snaps:
+                if getattr(s, "cve_id", "") == f"DRIFT-{spec.control_id}" and getattr(s, "status", "") == "active":
+                    s.status = "rolled_back" if rb_restored else "rollback_failed"
+                    changed = True
+            if changed:
+                snapshot_engine.save_snapshots(all_snaps)
+        except Exception:
+            pass
     fail_reason = rem_msg if not ok else (svc_msg if not svc_ok else f"Post-remediation verification remained {post_state.value}: {post_cur}")
     return ControlEvaluation(
         control=spec,

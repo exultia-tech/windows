@@ -48,7 +48,12 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import __version__
 from .provenance import ProvenanceVerifier
-from .runtime_env import clean_host_env, detect_bundled_ca_bundle, open_url
+from .runtime_env import (
+    clean_host_env,
+    detect_bundled_ca_bundle,
+    get_self_update_binary_override,
+    open_url,
+)
 
 
 DEFAULT_UPDATE_MIRRORS: Tuple[str, ...] = ("https://mirror.exultia.tech",)
@@ -207,7 +212,7 @@ def resolve_running_binary_path(explicit_path: Optional[str] = None) -> Optional
     if explicit_path:
         return Path(os.path.realpath(explicit_path))
 
-    env_override = (os.environ.get("EXULTIA_SELF_UPDATE_BINARY") or "").strip()
+    env_override = get_self_update_binary_override()
     if env_override:
         return Path(os.path.realpath(env_override))
 
@@ -294,9 +299,12 @@ def _verify_binary_magic(path: Path, platform_key: str) -> Tuple[bool, str]:
         if not magic.startswith(b"MZ"):
             return (False, f"Staged Windows binary missing PE 'MZ' header (got {magic!r})")
     elif platform_key.startswith(("linux", "freebsd")):
-        # Allow ELF binaries or POSIX shebang scripts (used in unit tests)
-        if not (magic == b"\x7fELF" or magic.startswith(b"#!")):
-            return (False, f"Staged POSIX binary missing ELF header (got {magic!r})")
+        # Allow ELF binaries; POSIX shebang scripts only permitted outside frozen standalone binaries
+        if magic == b"\x7fELF":
+            return (True, "OK")
+        if not getattr(sys, "frozen", False) and magic.startswith(b"#!"):
+            return (True, "OK")
+        return (False, f"Staged POSIX binary missing ELF header (got {magic!r})")
     return (True, "OK")
 
 
@@ -594,7 +602,7 @@ class SelfUpdater:
             return pending
         return None
 
-    def check_boot_watchdog(self) -> Optional[Dict[str, Any]]:
+    def check_boot_watchdog(self, *, already_counted_boot: Optional[bool] = None) -> Optional[Dict[str, Any]]:
         """
         Crash-safe boot watchdog: if `pending_update.json` is still unconfirmed across
         more than `max_boot_attempts` startups, automatically restores `<exe>.prev`
@@ -612,12 +620,20 @@ class SelfUpdater:
                 ext_attempts = int(raw_cnt) if raw_cnt else 0
             except Exception:
                 ext_attempts = 0
-        attempts = max(int(pending.get("boot_attempts") or 0), ext_attempts) + 1
+        boot_attempts = int(pending.get("boot_attempts") or 0)
+        if already_counted_boot is None:
+            already_counted_boot = ext_attempts > boot_attempts
+        attempts = max(boot_attempts, ext_attempts) if already_counted_boot else (max(boot_attempts, ext_attempts) + 1)
         pending["boot_attempts"] = attempts
         pending["last_boot_attempt_at"] = _utc_now_iso()
         _atomic_write_json(self.pending_file, pending)
         try:
             self.attempts_file.write_text(f"{attempts}\n", encoding="utf-8")
+            if os.name != "nt":
+                try:
+                    os.chmod(self.attempts_file, 0o600)
+                except OSError:
+                    pass
         except OSError:
             pass
 
@@ -1349,7 +1365,17 @@ class SelfUpdater:
                 if (self._has_explicit_pubkey_override and self.pubkey_hex != ProvenanceVerifier.DEFAULT_ED25519_PUBKEY_HEX)
                 else None
             )
-            exp_art_name = Path(str(desc.get("binary_path") or download_rel)).name
+            raw_art_ref = desc.get("binary_path")
+            if not raw_art_ref:
+                if use_archive:
+                    raw_art_ref = desc.get("archive_member") or (
+                        "exultia.exe" if platform_key.startswith("windows") else "exultia"
+                    )
+                else:
+                    raw_art_ref = download_rel
+            exp_art_name = Path(str(raw_art_ref)).name
+            if use_archive and exp_art_name.endswith((".tar.gz", ".tgz")):
+                exp_art_name = "exultia.exe" if platform_key.startswith("windows") else "exultia"
             dsse_ok, dsse_detail = ProvenanceVerifier.verify_dsse_attestation(
                 att_doc,
                 artifact_path=str(staged_bin),

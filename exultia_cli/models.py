@@ -237,7 +237,14 @@ def _synthesize_vantage_mitigation_commands(
             if dom and dom not in seen_d:
                 seen_d.add(dom)
                 valid_domains.append(dom)
-        sample_domains = valid_domains[:50] if valid_domains else ["phish-sinkhole.invalid"]
+        if not valid_domains:
+            return (
+                "No valid phishing domains supplied in feed; skipped sinkhole write.",
+                [],
+                "false",
+                "true",
+            )
+        sample_domains = valid_domains[:50]
         list_path = f"/etc/exultia/blocklists/openphish-{day_str}.domains"
         sinkhole_conf = f"/etc/exultia/blocklists/dns-sinkhole-{day_str}.conf"
         dom_payload = "\\n".join(sample_domains)
@@ -265,7 +272,6 @@ def _synthesize_vantage_mitigation_commands(
     if ind_type == "threatfox_iocs":
         c2_ips: List[str] = []
         c2_domains: List[str] = []
-        hashes: List[str] = []
         seen_ip = set()
         seen_dom = set()
         for raw_i in ind_list[:100]:
@@ -276,7 +282,6 @@ def _synthesize_vantage_mitigation_commands(
                     c2_ips.append(ip_v)
                 continue
             if re.fullmatch(r"[a-fA-F0-9]{32,64}", str(raw_i).strip()):
-                hashes.append(str(raw_i).strip())
                 continue
             dom_v = _extract_domain_from_indicator(raw_i)
             if dom_v and dom_v not in seen_dom:
@@ -465,8 +470,9 @@ def _synthesize_vantage_mitigation_commands(
         f"(command -v pkg >/dev/null 2>&1 && pkg info -e {safe_pkg} >/dev/null 2>&1)"
     )
     rollback = (
-        f"(command -v dnf >/dev/null 2>&1 && dnf history undo last -y) || "
-        f"(command -v bectl >/dev/null 2>&1 && echo 'Use bectl activate <checkpoint> to roll back FreeBSD package transaction') || true"
+        f"if command -v dnf >/dev/null 2>&1; then dnf history undo last -y; "
+        f"elif command -v bectl >/dev/null 2>&1; then echo 'UNSUPPORTED: Use bectl activate <checkpoint> to roll back FreeBSD package transaction' >&2; exit 2; "
+        f"else echo 'UNSUPPORTED: Automated package downgrade unavailable for {safe_pkg}' >&2; exit 2; fi"
     )
     return summary, cmds, verify, rollback
 

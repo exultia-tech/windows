@@ -52,9 +52,11 @@ class KineticWebhookListener:
         self.ssl_keyfile = ssl_keyfile or os.environ.get("EXULTIA_WEBHOOK_TLS_KEY")
         has_tls = bool(self.ssl_certfile and self.ssl_keyfile)
         if not self._is_loopback_host(host):
-            if not has_tls and not (
-                allow_insecure_remote or os.environ.get("EXULTIA_WEBHOOK_ALLOW_REMOTE_HTTP") == "1"
-            ):
+            env_allow_http = (
+                not getattr(sys, "frozen", False)
+                and os.environ.get("EXULTIA_WEBHOOK_ALLOW_REMOTE_HTTP") == "1"
+            )
+            if not has_tls and not (allow_insecure_remote or env_allow_http):
                 raise PermissionError(
                     f"Refusing plaintext HTTP webhook listener on non-loopback address '{host}' without TLS "
                     "(configure ssl_certfile/ssl_keyfile or bind 127.0.0.1)"
@@ -226,6 +228,12 @@ class KineticWebhookListener:
                     return 400, {
                         "ok": False,
                         "error": "fullauto mode via webhook requires explicit 'confirm': true in request payload",
+                    }
+                ent_ok, _ent_meta, ent_msg = self.engine.verify_commercial_entitlement(require_fleet_tier=True)
+                if not ent_ok:
+                    return 403, {
+                        "ok": False,
+                        "error": f"[Exultia License Gate] fullauto mode via webhook requires commercial fleet entitlement: {ent_msg}",
                     }
                 res = self.engine.execute_fullauto_cycle(
                     confirm=True,

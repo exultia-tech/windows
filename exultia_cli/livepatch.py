@@ -269,11 +269,7 @@ class KernelLivepatchEngine:
         """
         t0 = time.time()
         caps = self.probe_kernel_capabilities()
-        if (
-            platform.system() != "Linux"
-            and not is_test_mode()
-            and not (dry_run and custom_staging_dir)
-        ):
+        if platform.system() != "Linux" and not is_test_mode():
             return {
                 "mode": mode,
                 "non_commercial_open_source": True,
@@ -293,13 +289,14 @@ class KernelLivepatchEngine:
                 "newly_applied_guard_count": 0,
                 "active_livepatches": [],
             }
-        if custom_staging_dir:
-            self.livepatch_dir = Path(custom_staging_dir) / "livepatch"
+        eff_livepatch_dir = Path(custom_staging_dir) / "livepatch" if custom_staging_dir else self.livepatch_dir
         if not dry_run:
-            self.livepatch_dir.mkdir(parents=True, exist_ok=True)
+            if custom_staging_dir:
+                self.livepatch_dir = eff_livepatch_dir
+            eff_livepatch_dir.mkdir(parents=True, exist_ok=True)
             if os.name != "nt":
                 try:
-                    os.chmod(self.livepatch_dir, 0o700)
+                    os.chmod(eff_livepatch_dir, 0o700)
                 except Exception:
                     pass
 
@@ -313,6 +310,7 @@ class KernelLivepatchEngine:
 
         active_map = {r["cve_id"]: r for r in self.get_active_livepatches()}
         applied_ids: List[str] = []
+        failed_ids: List[str] = []
         newly_applied_ids: List[str] = []
         newly_applied_livepatches: List[str] = []
         newly_applied_guards: List[str] = []
@@ -339,14 +337,11 @@ class KernelLivepatchEngine:
             if not re.match(r"^[a-zA-Z0-9_-]+$", cve_id) or not re.match(r"^[a-zA-Z0-9_]+$", mod_name):
                 continue
 
-            bundle_dir = self.livepatch_dir / cve_id.lower()
+            bundle_dir = eff_livepatch_dir / cve_id.lower()
             state_marker = bundle_dir / "livepatch_active.state"
             if not cve_filter and cve_id in active_map and state_marker.exists():
                 applied_ids.append(cve_id)
                 continue
-            klp_c_path = bundle_dir / f"{mod_name}.c"
-            makefile_path = bundle_dir / "Makefile"
-            ebpf_c_path = bundle_dir / f"ebpf_{mod_name}.bpf.c"
             materialize_klp_files = (not dry_run)
             if materialize_klp_files:
                 bundle_dir.mkdir(parents=True, exist_ok=True)
@@ -356,23 +351,8 @@ class KernelLivepatchEngine:
                     except Exception:
                         pass
 
-                # 1. Write upstream CONFIG_LIVEPATCH C source & Kbuild Makefile
-                klp_c_path.write_text(self.generate_klp_c_source(spec), encoding="utf-8")
-
-                makefile_path.write_text(
-                    f"obj-m += {mod_name}.o\n"
-                    "KDIR ?= /lib/modules/$(shell uname -r)/build\n"
-                    "all:\n"
-                    "\t$(MAKE) -C $(KDIR) M=$(PWD) modules\n"
-                    "clean:\n"
-                    "\t$(MAKE) -C $(KDIR) M=$(PWD) clean\n",
-                    encoding="utf-8",
-                )
-
-                # 2. Write eBPF CO-RE function shield source
-                ebpf_c_path.write_text(self.generate_ebpf_core_source(spec), encoding="utf-8")
-
-            # 3. Write executable apply & unload scripts combining CONFIG_LIVEPATCH + kprobe/eBPF + sysctl guard
+            # Write executable apply & unload scripts combining runtime sysctl/netfilter guards
+            # (broken .c / Makefile / ebpf_*.bpf.c stub synthesis retired)
             state_marker = bundle_dir / "livepatch_active.state"
             apply_sh = bundle_dir / "apply_livepatch.sh"
             unload_sh = bundle_dir / "unload_livepatch.sh"
@@ -428,8 +408,8 @@ class KernelLivepatchEngine:
                     "iptables -t raw -I PREROUTING 1 -p tcp --syn -m u32 --u32 \"0>>24&0x0f=6:15\" -j DROP; fi)"
                 )
                 interim_unload_cmd = (
-                    f"(command -v nft >/dev/null 2>&1 && nft delete table ip {nft_table} 2>/dev/null) || true; "
-                    "(command -v iptables >/dev/null 2>&1 && iptables -t raw -D PREROUTING -p tcp --syn -m u32 --u32 \"0>>24&0x0f=6:15\" -j DROP 2>/dev/null) || true"
+                    f"(if command -v nft >/dev/null 2>&1 && nft list table ip {nft_table} >/dev/null 2>&1; then nft delete table ip {nft_table}; fi) && "
+                    "(if command -v iptables >/dev/null 2>&1 && iptables -t raw -C PREROUTING -p tcp --syn -m u32 --u32 \"0>>24&0x0f=6:15\" -j DROP 2>/dev/null; then iptables -t raw -D PREROUTING -p tcp --syn -m u32 --u32 \"0>>24&0x0f=6:15\" -j DROP; fi)"
                 )
 
             if sysctl_key:
@@ -476,12 +456,14 @@ class KernelLivepatchEngine:
                 f"echo 'VERIFIED_GUARD:{target_sym}' > {q_marker}"
             )
             unload_cmd = (
-                f"{sysctl_unload_cmd}; "
-                f"{modprobe_unload_cmd}"
-                f"{interim_unload_cmd}; "
-                f"{kprobe_detach_cmd}; "
-                f"(if [ -d '/sys/kernel/livepatch/{mod_name}' ]; then echo 0 > '/sys/kernel/livepatch/{mod_name}/enabled' 2>/dev/null || true; rmmod {q_mod} 2>/dev/null || true; fi); "
-                f"rm -f {q_marker}"
+                f"rc=0; "
+                f"({sysctl_unload_cmd}) || rc=1; "
+                + (f"(rm -f {modprobe_conf}) || rc=1; " if target_obj != "vmlinux" else "")
+                + f"({interim_unload_cmd}) || rc=1; "
+                f"({kprobe_detach_cmd}) || rc=1; "
+                f"(if [ -d '/sys/kernel/livepatch/{mod_name}' ]; then "
+                f"(echo 0 > '/sys/kernel/livepatch/{mod_name}/enabled' 2>/dev/null && rmmod {q_mod} 2>/dev/null) || rc=1; fi); "
+                f"if [ \"$rc\" -eq 0 ]; then rm -f {q_marker}; fi; exit \"$rc\""
             )
             live_checks = [c for c in (sysctl_verify_cmd, interim_verify_cmd) if c]
             verify_cmd = (
@@ -499,9 +481,6 @@ class KernelLivepatchEngine:
                     json.dumps(
                         {
                             **spec,
-                            "klp_source": str(klp_c_path),
-                            "ebpf_source": str(ebpf_c_path),
-                            "makefile": str(makefile_path),
                             "apply_script": str(apply_sh),
                             "unload_script": str(unload_sh),
                         },
@@ -511,11 +490,7 @@ class KernelLivepatchEngine:
                 )
 
             is_test_or_dry = dry_run or is_test_mode()
-            if (
-                platform.system() != "Linux"
-                and not is_test_mode()
-                and not (dry_run and custom_staging_dir)
-            ):
+            if platform.system() != "Linux" and not is_test_mode():
                 print(
                     f"[Kinetic Kernel Livepatch] [NOT_APPLICABLE] Skipping Linux kernel guard {cve_id} on {platform.system()}."
                 )
@@ -590,8 +565,6 @@ class KernelLivepatchEngine:
                     "mechanism": mechanism_label,
                     "evidence_state": evidence_state,
                     "livepatch_verified_in_sysfs": klp_active,
-                    "klp_source_path": str(klp_c_path),
-                    "ebpf_source_path": str(ebpf_c_path),
                     "state_marker": str(state_marker),
                     "unload_command": unload_cmd,
                     "applied_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -606,7 +579,7 @@ class KernelLivepatchEngine:
                         snapshot_id=f"SNAP-KLP-{cve_id}-{int(time.time() * 1000)}",
                         cve_id=cve_id,
                         target_path=f"kernel:livepatch:{spec['target_symbol']}",
-                        backup_path=str(klp_c_path),
+                        backup_path="",
                         sha256_pre="KERNEL_RUNTIME_BASELINE",
                         sha256_post="KERNEL_LIVEPATCH_ACTIVE" if klp_active else "KERNEL_GUARD_MITIGATED",
                         rollback_command=unload_cmd,
@@ -628,12 +601,31 @@ class KernelLivepatchEngine:
                         item_ms,
                     )
             else:
+                failed_ids.append(cve_id)
                 item_ms = (time.time() - item_t0) * 1000
                 print(
                     f"[Kinetic Kernel Livepatch] [FAILED] Fail-closed verification failed for {cve_id} "
                     f"(apply_rc={rc}, verify_rc={v_rc}). Rolling back partial state..."
                 )
-                self.engine.execute_shell(unload_cmd, dry_run=dry_run)
+                rb_fail_cmd = unload_cmd
+                if sysctl_key:
+                    shared_sysctls_fail = set()
+                    for rem_cve, rem_item in active_map.items():
+                        if rem_cve.upper() == cve_id.upper():
+                            continue
+                        rem_k = rem_item.get("sysctl_guard_key") or ""
+                        if not rem_k:
+                            rem_spec = next((s for s in OPEN_SOURCE_KERNEL_LIVEPATCHES if s.get("cve_id", "").upper() == rem_cve.upper()), {})
+                            rem_k = rem_spec.get("sysctl_guard_key") or ""
+                        if rem_k:
+                            shared_sysctls_fail.add(str(rem_k))
+                    if sysctl_key in shared_sysctls_fail:
+                        rb_fail_cmd = re.sub(
+                            rf"\s*&&\s*\(sysctl -w {re.escape(sysctl_key)}=[^)]+\)\s*",
+                            " ",
+                            rb_fail_cmd,
+                        )
+                self.engine.execute_shell(rb_fail_cmd, dry_run=dry_run)
                 if not dry_run:
                     self.engine.log_audit(
                         "KERNEL_LIVEPATCH_APPLY",
@@ -646,18 +638,20 @@ class KernelLivepatchEngine:
         active_list = list(active_map.values())
         if not dry_run:
             self.save_active_livepatches(active_list)
-        all_verified_klp = bool(active_list) and all(r.get("livepatch_verified_in_sysfs") for r in active_list)
+        all_verified_klp = bool(active_list) and not failed_ids and all(r.get("livepatch_verified_in_sysfs") for r in active_list)
+        req_reboot: Optional[bool] = None if (dry_run and not active_list and not failed_ids) else (not all_verified_klp)
 
         return {
             "mode": mode,
             "non_commercial_open_source": True,
-            "requires_reboot": not all_verified_klp,
-            "full_kernel_remediation_pending_reboot": not all_verified_klp,
+            "requires_reboot": req_reboot,
+            "full_kernel_remediation_pending_reboot": req_reboot,
             "zero_reboot_guaranteed": all_verified_klp,
             "livepatch_verified_count": sum(1 for r in active_list if r.get("livepatch_verified_in_sysfs")),
             "runtime_mitigated_count": sum(1 for r in active_list if r.get("evidence_state") == "MITIGATED"),
+            "failed_livepatches": failed_ids,
             "capabilities": caps,
-            "livepatch_staging_dir": str(self.livepatch_dir),
+            "livepatch_staging_dir": str(eff_livepatch_dir),
             "applied_livepatches": applied_ids,
             "applied_count": len(applied_ids),
             "newly_applied_count": len(newly_applied_ids),

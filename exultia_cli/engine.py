@@ -44,6 +44,7 @@ from .runtime_env import (
     clean_host_env,
     configure_network_runtime,
     get_network_runtime_status,
+    get_shim_path,
     is_test_mode,
     mask_proxy_url,
     open_url,
@@ -114,7 +115,7 @@ def _is_exultia_origin(url: str) -> bool:
     host = (parsed.hostname or "").lower()
     scheme = (parsed.scheme or "").lower()
     if host in ("localhost", "127.0.0.1", "::1"):
-        return scheme in ("http", "https")
+        return scheme in ("http", "https") and is_test_mode() and not getattr(sys, "frozen", False)
     if scheme != "https":
         return False
     if host in ("mirror.exultia.tech", "download.exultia.tech"):
@@ -1323,6 +1324,8 @@ webhook_secret =
             "auto_update": "auto_update",
             "self_update": "auto_update",
             "allow_downgrade": "allow_downgrade",
+            "strict_airgap_metadata": "strict_airgap_metadata",
+            "strict_feed_metadata": "strict_airgap_metadata",
         }
         for src_k, dst_k in bool_map.items():
             if src_k in raw_kv and str(raw_kv[src_k]).strip() != "":
@@ -1339,6 +1342,7 @@ webhook_secret =
             "tpm_pcr_index": ("tpm_pcr_index", 16, 0, 23),
             "update_check_interval": ("update_check_interval", 3600, 10, 604800),
             "check_interval_sec": ("update_check_interval", 3600, 10, 604800),
+            "feed_limit": ("feed_limit", 50000, 1, 500000),
         }
         for src_k, (dst_k, dflt, min_v, max_v) in int_map.items():
             if src_k in raw_kv and str(raw_kv[src_k]).strip() != "":
@@ -1421,8 +1425,6 @@ webhook_secret =
             "update_channel": "update_channel",
             "update_mirror_urls": "update_mirror_urls",
             "update_mirror_url": "update_mirror_urls",
-            "strict_airgap_metadata": "strict_airgap_metadata",
-            "strict_feed_metadata": "strict_airgap_metadata",
         }
         for src_k, dst_k in str_map.items():
             if src_k in raw_kv:
@@ -1671,15 +1673,26 @@ webhook_secret =
             except OSError:
                 continue
 
+        watermark_expired = False
         for raw_key_text in raw_sources:
             try:
                 if raw_key_text.startswith("{"):
                     data = json.loads(raw_key_text)
-                    if isinstance(data.get("keyDelegation"), dict):
-                        ProvenanceVerifier.verify_and_apply_key_delegation(
+                    # Never persist or globally apply keyDelegation before verifying the outer license signature
+                    _prev_lic_del = None
+                    _prev_lic_rev = None
+                    _has_lic_kd = isinstance(data.get("keyDelegation"), dict)
+                    if _has_lic_kd:
+                        _prev_lic_del = dict(ProvenanceVerifier._delegated_keys)
+                        _prev_lic_rev = set(ProvenanceVerifier._revoked_key_ids)
+                        kd_lic_ok, _ = ProvenanceVerifier.verify_and_apply_key_delegation(
                             data,
                             state_path=self.config_dir / "trusted_keys.json",
+                            persist=False,
+                            apply_global=False,
                         )
+                        if not kd_lic_ok:
+                            _has_lic_kd = False
                     license_id = str(data.get("licenseId") or data.get("license_id") or license_id)
                     claimed_tier = str(data.get("tier") or "enterprise").strip().lower()
                     claimed_nodes = int(data.get("nodes") or data.get("licensedNodes") or 25)
@@ -1724,6 +1737,16 @@ webhook_secret =
                                 role="license",
                                 key_id=str(data.get("keyId") or "") or None,
                             )
+                        if lic_ok and _has_lic_kd and not license_expired:
+                            ProvenanceVerifier.verify_and_apply_key_delegation(
+                                data,
+                                state_path=self.config_dir / "trusted_keys.json",
+                                persist=True,
+                                apply_global=True,
+                            )
+                        elif _prev_lic_del is not None and _prev_lic_rev is not None:
+                            ProvenanceVerifier._delegated_keys = _prev_lic_del
+                            ProvenanceVerifier._revoked_key_ids = _prev_lic_rev
                         if lic_ok and license_expired:
                             verification_status = "expired_ed25519"
                             tier = "community"
@@ -1738,6 +1761,9 @@ webhook_secret =
                             tier = "community"
                             licensed_nodes = 0
                     else:
+                        if _prev_lic_del is not None and _prev_lic_rev is not None:
+                            ProvenanceVerifier._delegated_keys = _prev_lic_del
+                            ProvenanceVerifier._revoked_key_ids = _prev_lic_rev
                         verification_status = "format_only_unverified"
                         tier = "community"
                         licensed_nodes = 0
@@ -1780,12 +1806,28 @@ webhook_secret =
                             role="license",
                             key_id=str(wm.get("keyId") or "") or None,
                         )
+                    wm_exp_raw = str(wm.get("expiresAt") or wm.get("expires_at") or "").strip()
+                    if wm_exp_raw:
+                        try:
+                            wm_exp_dt = datetime.datetime.fromisoformat(wm_exp_raw.replace("Z", "+00:00"))
+                            if wm_exp_dt.tzinfo is None:
+                                wm_exp_dt = wm_exp_dt.replace(tzinfo=datetime.timezone.utc)
+                            if datetime.datetime.now(datetime.timezone.utc) > wm_exp_dt:
+                                watermark_expired = True
+                        except Exception:
+                            watermark_expired = True
+                    elif getattr(sys, "frozen", False):
+                        watermark_expired = True
                     observed_hash = str(wm.get("nodeHashObserved") or node_hash)
-                    if wm_verified:
+                    if wm_verified and not watermark_expired:
                         license_id = str(wm.get("licenseId") or license_id)
                         tier = str(wm.get("tier") or tier)
                         watermark_sig = wm_sig
                         verification_status = "server_watermark_ed25519_verified"
+                    elif wm_verified and watermark_expired:
+                        watermark_sig = wm_sig
+                        if verification_status == "unlicensed":
+                            verification_status = "server_watermark_expired"
                     elif wm_sig and wm_sig != "unsigned_local":
                         watermark_sig = wm_sig
                         if verification_status == "unlicensed":
@@ -1803,7 +1845,8 @@ webhook_secret =
             "verificationStatus": verification_status,
             "expired": license_expired,
             "expiresAt": license_expires_at,
-            "commercialEntitled": bool((has_valid_signed_license and not license_expired) or has_valid_pat_entitlement),
+            "watermarkExpired": watermark_expired,
+            "commercialEntitled": bool(has_valid_signed_license and not license_expired),
             "signedOfflineKeyValid": bool(has_valid_signed_license and not license_expired),
             "patConfigured": bool(has_valid_pat_entitlement),
             "hostNodeHash": node_hash,
@@ -1869,6 +1912,8 @@ webhook_secret =
 
         if (
             meta.get("verificationStatus") == "server_watermark_ed25519_verified"
+            and meta.get("nodeOriginVerified") is True
+            and not meta.get("watermarkExpired")
             and str(meta.get("tier") or "").lower() in ("team", "enterprise", "fleet")
             and str(meta.get("watermarkSignature") or "").lower().startswith("ed25519:")
         ):
@@ -1980,6 +2025,8 @@ webhook_secret =
                             buf.append((act_up, cve_id, status, details, ext_tpm, pcr_idx))
                     else:
                         buf.append((act_up, cve_id, status, details, ext_tpm, pcr_idx))
+            except RuntimeError as ev_rt_err:
+                sys.stderr.write(f"[Kinetic EventLog Warning] Eventlog append failed (possible tampering): {ev_rt_err}\n")
             except Exception:
                 pass
         if sync_cbom and not getattr(self, "_defer_cbom_sync", False) and not getattr(self, "_in_batch_tx", False):
@@ -2013,7 +2060,9 @@ webhook_secret =
         distro = self.detect_host_os(policy.target_os)
         staged = self.get_staged_patches(staging_dir or policy.staging_dir or None)
         snapshots = self.get_snapshots()
-        audits = self.get_all_audit_entries()[-250:]
+        all_audits = self.get_all_audit_entries()
+        total_audit_count = len(all_audits)
+        audits = all_audits[-250:]
         livepatches = self.livepatch_engine.get_active_livepatches()
         lp_caps = self.livepatch_engine.probe_kernel_capabilities()
         ev_chain = self.eventlog.verify_chain()
@@ -2021,7 +2070,8 @@ webhook_secret =
         observed_host = capture_observed_host_state(distro, is_kernel=True)
         rollback_benchmarks = self.get_rollback_benchmarks()
 
-        serial_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"exultia.cbom.{self.base_dir}"))
+        host_id_seed = self.compute_node_hash()
+        serial_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"exultia.cbom.{host_id_seed}.{self.base_dir}"))
         host_ref = f"host-os-{distro}"
 
         components: List[Dict[str, Any]] = []
@@ -2072,7 +2122,7 @@ webhook_secret =
                 "appliedAt": rec.applied_at,
                 "provenance": {
                     "feedSource": rec.feed_source,
-                    "observedOnEndpoint": rec.status != "staged",
+                    "observedOnEndpoint": rec.status in ("applied", "verified", "remediated"),
                 },
             }
             if rec.status != "staged":
@@ -2224,7 +2274,7 @@ webhook_secret =
                 "secondaryFeedsConfigured": policy.secondary_feeds,
                 "evidenceStateCounts": state_counts,
                 "observedHostState": observed_host,
-                "auditLogTruncated": len(audits) >= 500,
+                "auditLogTruncated": total_audit_count > 250,
                 "rollbackBenchmarksByClass": rollback_benchmarks,
                 "attestationSummary": {
                     "eventlogEntries": int(ev_chain.get("entries") or 0),
@@ -2528,36 +2578,45 @@ webhook_secret =
         self._batch_eval_dirty = False
         self._batch_completed_idempotent_ops = set()
         self._batch_deferred_reloads = []
+        is_batch_dry = bool(getattr(self, "_daemon_dry_run", False))
+        self._batch_dry_run = is_batch_dry
         self._start_batch_shell()
         try:
             yield self
         finally:
-            if self._batch_deferred_reloads and platform.system() != "Windows":
+            eff_dry = bool(getattr(self, "_batch_dry_run", False) or getattr(self, "_daemon_dry_run", False))
+            if self._batch_deferred_reloads and platform.system() != "Windows" and not eff_dry:
                 for rel_cmd in list(self._batch_deferred_reloads):
                     try:
                         self._run_posix_batch_patch([rel_cmd], "true", allow_dedup=False)
                     except Exception:
                         pass
             self._stop_batch_shell()
-            self._flush_audit_buffer()
-            event_buf = list(getattr(self, "_batch_eventlog_buffer", None) or [])
-            if event_buf:
-                for act_up, cve_id, status, details, ext_tpm, pcr_idx in event_buf:
-                    try:
-                        self.eventlog.append_event(
-                            action=act_up,
-                            target_id=cve_id,
-                            status=status,
-                            details=details,
-                            extend_tpm=ext_tpm,
-                            pcr_index=pcr_idx,
-                        )
-                    except Exception:
-                        pass
-            if self._batch_snapshots is not None and self._batch_dirty_snaps > 0:
-                self._write_snapshots_to_disk(self._batch_snapshots)
-            if self._batch_eval_dirty and self._batch_eval_cache is not None:
-                self._write_eval_cache_to_disk(self._batch_eval_cache)
+            if eff_dry:
+                if getattr(self, "_batch_audit_buffer", None):
+                    self._batch_audit_buffer.clear()
+            else:
+                self._flush_audit_buffer()
+                event_buf = list(getattr(self, "_batch_eventlog_buffer", None) or [])
+                if event_buf:
+                    for act_up, cve_id, status, details, ext_tpm, pcr_idx in event_buf:
+                        try:
+                            self.eventlog.append_event(
+                                action=act_up,
+                                target_id=cve_id,
+                                status=status,
+                                details=details,
+                                extend_tpm=ext_tpm,
+                                pcr_index=pcr_idx,
+                            )
+                        except RuntimeError as ev_rt_err:
+                            sys.stderr.write(f"[Kinetic EventLog Warning] Eventlog append failed (possible tampering): {ev_rt_err}\n")
+                        except Exception:
+                            pass
+                if self._batch_snapshots is not None and self._batch_dirty_snaps > 0:
+                    self._write_snapshots_to_disk(self._batch_snapshots)
+                if self._batch_eval_dirty and self._batch_eval_cache is not None:
+                    self._write_eval_cache_to_disk(self._batch_eval_cache)
             self._batch_snapshots = None
             self._batch_dirty_snaps = 0
             self._batch_eventlog_buffer = []
@@ -2566,11 +2625,12 @@ webhook_secret =
             self._batch_eval_dirty = False
             self._batch_completed_idempotent_ops = set()
             self._batch_deferred_reloads = []
+            self._batch_dry_run = False
             self._in_batch_tx = False
             self._batch_quiet = prev_quiet
             self._defer_cbom_sync = prev_defer
             self._feed_summary_cache = None
-            if not prev_defer:
+            if not prev_defer and not eff_dry:
                 try:
                     self.generate_activity_cbom()
                 except Exception:
@@ -3333,7 +3393,7 @@ webhook_secret =
             is_live_win_host = (
                 platform.system() == "Windows"
                 and not is_test_mode()
-                and not os.environ.get("EXULTIA_SHIM_PATH")
+                and not get_shim_path()
             )
             if rule_id.startswith("EXPR-WINDOWS-"):
                 if not is_live_win_host:
@@ -3358,7 +3418,7 @@ webhook_secret =
         is_live_posix_host = (
             platform.system() != "Windows"
             and not is_test_mode()
-            and not os.environ.get("EXULTIA_SHIM_PATH")
+            and not get_shim_path()
             and self._is_same_linux_distro_family(eff_os, self.detect_host_os())
         )
         if not is_live_posix_host:
@@ -3538,7 +3598,7 @@ webhook_secret =
         if override_os and override_os.strip():
             return override_os.strip().lower()
         cached = getattr(self, "_cached_host_os", None)
-        if cached and not is_test_mode() and not os.environ.get("EXULTIA_SHIM_PATH"):
+        if cached and not is_test_mode() and not get_shim_path():
             return cached
 
         os_release = Path("/etc/os-release")
@@ -3585,7 +3645,7 @@ webhook_secret =
                 detected = "windows-server" if "server" in rel_low else "windows"
             else:
                 detected = "ubuntu"
-        if not is_test_mode() and not os.environ.get("EXULTIA_SHIM_PATH"):
+        if not is_test_mode() and not get_shim_path():
             self._cached_host_os = detected
         return detected
 
@@ -4114,7 +4174,7 @@ webhook_secret =
         if (
             platform.system() == "Linux"
             and not is_test_mode()
-            and not os.environ.get("EXULTIA_SHIM_PATH")
+            and not get_shim_path()
             and shutil.which("dnf") is None
             and shutil.which("yum") is not None
         ):
@@ -4382,14 +4442,14 @@ webhook_secret =
         is_live_linux_host = (
             platform.system() == "Linux"
             and not is_test_mode()
-            and not os.environ.get("EXULTIA_SHIM_PATH")
+            and not get_shim_path()
             and str(stage_root) == str(self.staging_dir)
             and self._is_same_linux_distro_family(target_os, self.detect_host_os())
         )
         is_live_win_host = (
             platform.system() == "Windows"
             and not is_test_mode()
-            and not os.environ.get("EXULTIA_SHIM_PATH")
+            and not get_shim_path()
             and target_os.startswith("win")
         )
         host_inv = (
@@ -4406,7 +4466,7 @@ webhook_secret =
         try:
             for p in relevant:
                 pkg_name = p.package_upgrade.package_name or (p.affected_packages[0] if p.affected_packages else p.cve_id)
-                if pkg_name == "zfs-dkms" and not os.environ.get("EXULTIA_SHIM_PATH"):
+                if pkg_name == "zfs-dkms" and not get_shim_path():
                     pkg_name = "zfsutils-linux"
 
                 distro_cmd_map = getattr(p.package_upgrade, "distro_commands", {}) or {}
@@ -4499,7 +4559,7 @@ webhook_secret =
                             distro_target_pkgs + list(p.affected_packages or []),
                         )
 
-                if not os.environ.get("EXULTIA_SHIM_PATH"):
+                if not get_shim_path():
                     upgrade_cmd, ver_cmd, rb_cmd = self._normalize_os_patch_commands(
                         target_os, pkg_name, upgrade_cmd, ver_cmd, rb_cmd
                     )
@@ -4661,7 +4721,7 @@ webhook_secret =
         safe_pkg = shlex.quote(pkg_name.strip()) if pkg_name else "unknown"
         is_test_or_shim = (
             is_test_mode()
-            or bool(os.environ.get("EXULTIA_SHIM_PATH"))
+            or bool(get_shim_path())
         )
 
         # Strip any trailing `|| true` that might mask a primary package manager failure
@@ -4709,7 +4769,7 @@ webhook_secret =
         if (
             platform.system() != "Windows"
             and not is_test_mode()
-            and not os.environ.get("EXULTIA_SHIM_PATH")
+            and not get_shim_path()
             and self._is_same_linux_distro_family(target_os, self.detect_host_os())
         ):
             return self._is_package_installed_in_inventory(target_os, pkg_name, self.probe_host_inventory())
@@ -4931,6 +4991,7 @@ webhook_secret =
         token: Optional[str] = None,
         prefetched_patches: Optional[List[KineticPatch]] = None,
         host_inventory: Optional[Dict[str, Any]] = None,
+        tech_filter: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Executes full OS patch management lifecycle for the given OS:
@@ -5018,11 +5079,18 @@ webhook_secret =
                 host_inventory=host_inventory,
                 dry_run=dry_run,
             )
+            if tech_filter:
+                tf_tokens = {t.strip().lower() for t in str(tech_filter).split(",") if t.strip()}
+                if tf_tokens:
+                    def _rec_matches_tech(r: StagedPatchRecord) -> bool:
+                        blob = f"{getattr(r, 'short_tech', '')} {r.package_name} {r.title}".lower()
+                        return any(tok in blob for tok in tf_tokens)
+                    os_records = [r for r in os_records if _rec_matches_tech(r)]
             all_records = list(os_records) if dry_run else self.get_staged_patches(str(stage_root))
             is_live_linux_host = (
                 platform.system() == "Linux"
                 and not is_test_mode()
-                and not os.environ.get("EXULTIA_SHIM_PATH")
+                and not get_shim_path()
                 and str(stage_root) == str(self.staging_dir)
                 and self._is_same_linux_distro_family(target_os, self.detect_host_os())
             )
@@ -5070,7 +5138,7 @@ webhook_secret =
             step3_eol_repo_broken = False
             win_installed_kbs: Set[str] = (
                 {str(x).upper() for x in (self.probe_host_inventory().get("installed_kbs") or set())}
-                if (platform.system() == "Windows" and not is_test_mode() and not os.environ.get("EXULTIA_SHIM_PATH"))
+                if (platform.system() == "Windows" and not is_test_mode() and not get_shim_path())
                 else set()
             )
             installed_pkg_set: Set[str] = (
@@ -5223,6 +5291,14 @@ webhook_secret =
                                 )
                             continue
 
+                        if getattr(self, "strict_primitives", False):
+                            msg_sp = f"strict_primitives enabled; refusing raw shell disruptive staged upgrade for {rec.patch_id}"
+                            if not dry_run:
+                                self.log_audit("STRICT_PRIMITIVES_REJECTED", rec.cve_id, "BLOCKED", msg_sp, 0.0)
+                                rec.status = "blocked_strict_primitives"
+                                rec.evidence_state = "UNSUPPORTED"
+                                rec.applied_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                            continue
                         if dry_run:
                             self.execute_shell(rec.upgrade_command, dry_run=True)
                             if rec.verification_command and rec.verification_command != "true":
@@ -5386,6 +5462,14 @@ webhook_secret =
                                     f"Package {rec.package_name} is not installed on host; no action needed.",
                                     (time.time() - t0) * 1000,
                                 )
+                            continue
+                        if getattr(self, "strict_primitives", False):
+                            msg_sp = f"strict_primitives enabled; refusing raw shell disruptive staged upgrade for {rec.patch_id}"
+                            if not dry_run:
+                                self.log_audit("STRICT_PRIMITIVES_REJECTED", rec.cve_id, "BLOCKED", msg_sp, 0.0)
+                                rec.status = "blocked_strict_primitives"
+                                rec.evidence_state = "UNSUPPORTED"
+                                rec.applied_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                             continue
                         if dry_run:
                             self.execute_shell(rec.upgrade_command, dry_run=True)
@@ -5602,11 +5686,23 @@ webhook_secret =
             "StandardError=journal\n"
         )
 
+        # Map simple 5-field cron expressions to systemd OnCalendar when possible
+        cf_m, cf_h, cf_dom, cf_mon, cf_dow = cron_fields
+        on_cal_line = "OnCalendar=hourly"
+        if cf_dom == "*" and cf_mon == "*" and cf_dow == "*":
+            if cf_m.isdigit() and cf_h.isdigit():
+                on_cal_line = f"OnCalendar=*-*-* {int(cf_h):02d}:{int(cf_m):02d}:00"
+            elif cf_m.isdigit() and cf_h == "*":
+                on_cal_line = f"OnCalendar=*-*-* *:{int(cf_m):02d}:00"
+            elif cf_m == "0" and cf_h.startswith("*/") and cf_h[2:].isdigit():
+                on_cal_line = f"OnCalendar=*-*-* 00/{int(cf_h[2:])}:00:00"
+
         timer_content = (
             "[Unit]\n"
             "Description=Exultia Periodic Feed & Vendor-Native Patching Timer\n\n"
             "[Timer]\n"
-            "OnCalendar=hourly\n"
+            f"# Requested cron: {norm_cron}\n"
+            f"{on_cal_line}\n"
             f"OnCalendar=*-*-* {win_start}:00\n"
             "Persistent=true\n"
             "RandomizedDelaySec=120\n\n"
@@ -5687,9 +5783,11 @@ webhook_secret =
         return {
             "mode": norm_mode,
             "target_os": target_os,
-            "cron_expression": sync_cron,
+            "cron_expression": norm_cron,
             "deferred_window": deferred_window,
-            "installed_files": installed_files,
+            "dry_run": bool(dry_run),
+            "installed_files": [] if dry_run else installed_files,
+            "would_install_files": installed_files if dry_run else [],
             "vendor_native_timer_cmd": vendor_timer_cmd,
             "systemd_service_unit": str(systemd_dir / "exultia-patch.service"),
             "systemd_timer_unit": str(systemd_dir / "exultia-patch.timer"),
@@ -5709,20 +5807,22 @@ webhook_secret =
         an automated `--fullauto` patch cycle can safely and gracefully proceed.
         """
         cpu_count = max(1, os.cpu_count() or 1)
-        load_1m = 0.15
-        avail_mem_pct = 65.0
+        load_1m: Optional[float] = None
+        avail_mem_pct: Optional[float] = None
         active_interactive_sessions = 0
         ha_cluster_state = "local_only"
-        metrics_source = "fallback_estimate"
+        metrics_source = "unassessable"
 
         if simulated_metrics:
-            load_1m = float(simulated_metrics.get("load_1m", load_1m))
+            load_1m = float(simulated_metrics.get("load_1m", 0.15))
             cpu_count = int(simulated_metrics.get("cpu_count", cpu_count))
-            avail_mem_pct = float(simulated_metrics.get("avail_mem_pct", avail_mem_pct))
+            avail_mem_pct = float(simulated_metrics.get("avail_mem_pct", 65.0))
             active_interactive_sessions = int(simulated_metrics.get("active_sessions", 0))
             ha_cluster_state = str(simulated_metrics.get("ha_cluster_state", "ready"))
             metrics_source = "simulated"
         elif platform.system() == "Windows":
+            mem_ok_win = False
+            cpu_ok_win = False
             try:
                 import ctypes
 
@@ -5743,7 +5843,7 @@ webhook_secret =
                 ms.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
                 if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)) and ms.ullTotalPhys > 0:
                     avail_mem_pct = round((ms.ullAvailPhys / ms.ullTotalPhys) * 100.0, 2)
-                    metrics_source = "windows_ctypes"
+                    mem_ok_win = True
 
                 class _FILETIME(ctypes.Structure):
                     _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
@@ -5763,9 +5863,11 @@ webhook_secret =
                         if total_sys > 0:
                             busy_frac = max(0.0, min(1.0, (total_sys - d_idle) / total_sys))
                             load_1m = round(busy_frac * cpu_count, 3)
-                            metrics_source = "windows_ctypes"
+                            cpu_ok_win = True
+                if mem_ok_win and cpu_ok_win:
+                    metrics_source = "windows_ctypes"
             except Exception:
-                pass
+                metrics_source = "unassessable"
         else:
             load_read_ok = False
             mem_read_ok = False
@@ -5773,9 +5875,8 @@ webhook_secret =
                 try:
                     load_1m = float(os.getloadavg()[0])
                     load_read_ok = True
-                    metrics_source = "procfs_getloadavg"
                 except Exception:
-                    load_1m = None  # type: ignore[assignment]
+                    load_1m = None
             if Path("/proc/meminfo").exists():
                 try:
                     mem_text = Path("/proc/meminfo").read_text(encoding="utf-8")
@@ -5789,18 +5890,17 @@ webhook_secret =
                     if total_kb > 0:
                         avail_mem_pct = round((avail_kb / total_kb) * 100.0, 2)
                         mem_read_ok = True
-                        metrics_source = "procfs_getloadavg"
                 except Exception:
-                    avail_mem_pct = None  # type: ignore[assignment]
+                    avail_mem_pct = None
+            if load_read_ok and mem_read_ok:
+                metrics_source = "procfs_getloadavg"
             else:
-                avail_mem_pct = None  # type: ignore[assignment]
-            if not load_read_ok or not mem_read_ok:
                 metrics_source = "unassessable"
 
         if load_1m is None or avail_mem_pct is None:
             load_ratio = None
             ready = False
-            reasons = ["Unable to read host CPU load or memory telemetry from /proc (fail-closed)"]
+            reasons = ["Unable to read host CPU load or memory telemetry (fail-closed)"]
         else:
             load_ratio = round(load_1m / max(1, cpu_count), 3)
             ready = (
@@ -5846,6 +5946,7 @@ webhook_secret =
         token: Optional[str] = None,
         prefetched_patches: Optional[List[KineticPatch]] = None,
         host_inventory: Optional[Dict[str, Any]] = None,
+        tech_filter: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Executes `--fullauto` autonomous patching mode for HA clusters and load-balanced hosts:
@@ -5862,6 +5963,21 @@ webhook_secret =
             )
 
         target_os = self.detect_host_os(os_filter)
+        if not is_test_mode():
+            ent_ok, _ent_meta, ent_msg = self.verify_commercial_entitlement(
+                token=token,
+                require_fleet_tier=True,
+            )
+            if not ent_ok:
+                if not dry_run:
+                    self.log_audit("FULLAUTO_BLOCKED_LICENSE", f"FULLAUTO-{target_os.upper()}", "BLOCKED", ent_msg)
+                return {
+                    "fullauto": True,
+                    "confirmed": True,
+                    "status": "blocked_license_required",
+                    "target_os": target_os,
+                    "message": ent_msg,
+                }
         readiness = self.assess_dynamic_patch_readiness(simulated_metrics=simulated_metrics)
 
         if not readiness["ready_to_patch"]:
@@ -5952,6 +6068,7 @@ webhook_secret =
                 token=token,
                 prefetched_patches=prefetched_patches,
                 host_inventory=host_inventory,
+                tech_filter=tech_filter,
             )
         finally:
             pending_reboot_now = bool(patch_summary and patch_summary.get("reboot_scheduled") and not dry_run)
@@ -5989,7 +6106,7 @@ webhook_secret =
         return {
             "fullauto": True,
             "confirmed": True,
-            "status": "completed",
+            "status": "dry_run_preview" if dry_run else "completed",
             "target_os": target_os,
             "readiness": readiness,
             "ha_drain_graceful": ha_graceful,
@@ -6302,7 +6419,7 @@ webhook_secret =
         live_inv = self.probe_host_inventory() if (
             platform.system() != "Windows"
             and not is_test_mode()
-            and not os.environ.get("EXULTIA_SHIM_PATH")
+            and not get_shim_path()
         ) else None
 
         for src in sources:
@@ -6355,30 +6472,83 @@ webhook_secret =
                             raw_payload = json.loads(raw_bytes.decode("utf-8"))
                     if raw_payload is None:
                         continue
-                    if isinstance(raw_payload, dict) and isinstance(raw_payload.get("keyDelegation"), dict):
-                        ProvenanceVerifier.verify_and_apply_key_delegation(
-                            raw_payload,
-                            state_path=self.config_dir / "trusted_keys.json",
-                            persist=False,
-                            apply_global=False,
-                        )
                     require_strict_meta = bool(
                         (getattr(self, "sideloaded_preferences", None) or {}).get("strict_airgap_metadata")
                         or os.environ.get("EXULTIA_STRICT_FEED_METADATA") == "1"
                     )
+                    if isinstance(raw_payload, list):
+                        raw_rows_sec = raw_payload
+                    elif isinstance(raw_payload, dict):
+                        raw_rows_sec = (
+                            raw_payload.get("patches")
+                            if isinstance(raw_payload.get("patches"), list)
+                            else (
+                                raw_payload.get("advisories")
+                                if isinstance(raw_payload.get("advisories"), list)
+                                else (
+                                    raw_payload.get("bundles")
+                                    if isinstance(raw_payload.get("bundles"), list)
+                                    else (raw_payload.get("items") if isinstance(raw_payload.get("items"), list) else [])
+                                )
+                            )
+                        )
+                    else:
+                        raw_rows_sec = []
+                    sec_item_ids = [
+                        str(r.get("id") or r.get("cveId") or "")
+                        for r in raw_rows_sec
+                        if isinstance(r, dict)
+                    ]
+                    has_sec_kd = isinstance(raw_payload, dict) and isinstance(raw_payload.get("keyDelegation"), dict)
+                    _prev_sec_del = None
+                    _prev_sec_rev = None
+                    if has_sec_kd:
+                        _prev_sec_del = dict(ProvenanceVerifier._delegated_keys)
+                        _prev_sec_rev = set(ProvenanceVerifier._revoked_key_ids)
+                        kd_sec_ok, kd_sec_msg = ProvenanceVerifier.verify_and_apply_key_delegation(
+                            raw_payload,
+                            state_path=self.config_dir / "trusted_keys.json",
+                            persist=False,
+                            apply_global=True,
+                        )
+                        if not kd_sec_ok:
+                            ProvenanceVerifier._delegated_keys = _prev_sec_del
+                            ProvenanceVerifier._revoked_key_ids = _prev_sec_rev
+                            sys.stderr.write(f"[Exultia Secondary Feed] Rejected keyDelegation for '{redact_secret(src)}': {kd_sec_msg}\n")
+                            continue
                     if isinstance(raw_payload, dict) and isinstance(raw_payload.get("feedMetadata"), dict):
                         meta_key = hashlib.sha256(str(src).encode("utf-8")).hexdigest()[:12]
                         m_ok, m_msg = ProvenanceVerifier.verify_feed_metadata(
                             raw_payload["feedMetadata"],
                             state_path=self.config_dir / f"feed_seq_{meta_key}.json",
                             allow_unkeyed=False,
+                            item_ids=sec_item_ids,
                         )
                         if not m_ok:
+                            if _prev_sec_del is not None and _prev_sec_rev is not None:
+                                ProvenanceVerifier._delegated_keys = _prev_sec_del
+                                ProvenanceVerifier._revoked_key_ids = _prev_sec_rev
                             sys.stderr.write(f"[Exultia Secondary Feed] Rejected feed '{redact_secret(src)}': {m_msg}\n")
                             continue
+                        if has_sec_kd:
+                            kd_p_ok, kd_p_msg = ProvenanceVerifier.verify_and_apply_key_delegation(
+                                raw_payload,
+                                state_path=self.config_dir / "trusted_keys.json",
+                                persist=True,
+                                apply_global=True,
+                            )
+                            if not kd_p_ok:
+                                sys.stderr.write(f"[Exultia Secondary Feed] Rejected keyDelegation persistence for '{redact_secret(src)}': {kd_p_msg}\n")
+                                continue
                     elif require_strict_meta:
+                        if _prev_sec_del is not None and _prev_sec_rev is not None:
+                            ProvenanceVerifier._delegated_keys = _prev_sec_del
+                            ProvenanceVerifier._revoked_key_ids = _prev_sec_rev
                         sys.stderr.write(f"[Exultia Secondary Feed] Rejected unsigned feed envelope without feedMetadata: '{redact_secret(src)}'\n")
                         continue
+                    elif _prev_sec_del is not None and _prev_sec_rev is not None:
+                        ProvenanceVerifier._delegated_keys = _prev_sec_del
+                        ProvenanceVerifier._revoked_key_ids = _prev_sec_rev
                     if isinstance(raw_payload, list):
                         items_list = raw_payload
                     elif isinstance(raw_payload, dict):
@@ -6395,10 +6565,36 @@ webhook_secret =
                     clean_path = src[7:] if src.startswith("file://") else src
                     fp = Path(clean_path)
                     if fp.exists():
+                        require_strict_local = bool(
+                            (getattr(self, "sideloaded_preferences", None) or {}).get("strict_airgap_metadata")
+                            or os.environ.get("EXULTIA_STRICT_FEED_METADATA") == "1"
+                        )
+                        if require_strict_local:
+                            local_sec_doc = json.loads(fp.read_text(encoding="utf-8"))
+                            if not isinstance(local_sec_doc, dict) or not isinstance(local_sec_doc.get("feedMetadata"), dict):
+                                raise FeedIntegrityError(f"Airgap secondary feed '{src}' missing required signed feedMetadata")
+                            local_sec_rows = (
+                                local_sec_doc.get("patches")
+                                or local_sec_doc.get("advisories")
+                                or local_sec_doc.get("bundles")
+                                or local_sec_doc.get("items")
+                                or []
+                            )
+                            sec_meta_key = hashlib.sha256(str(src).encode("utf-8")).hexdigest()[:12]
+                            lm_ok, lm_msg = ProvenanceVerifier.verify_feed_metadata(
+                                local_sec_doc["feedMetadata"],
+                                state_path=self.config_dir / f"feed_seq_{sec_meta_key}.json",
+                                allow_unkeyed=False,
+                                item_ids=[str(r.get("id") or r.get("cveId") or "") for r in local_sec_rows if isinstance(r, dict)],
+                            )
+                            if not lm_ok:
+                                raise FeedIntegrityError(f"Airgap secondary feed metadata verification failed for '{src}': {lm_msg}")
                         items_list = self._load_normalized_feed_file_rows(fp, source_label=source_label)
                     else:
                         sys.stderr.write(f"[Exultia Secondary Feed] Warning: Secondary feed file not found: {src}\n")
                         continue
+            except FeedIntegrityError:
+                raise
             except Exception as e:
                 sys.stderr.write(f"[Exultia Secondary Feed] Warning: Failed to load secondary feed '{src}': {e}\n")
                 continue
@@ -6551,10 +6747,14 @@ webhook_secret =
         if target_cache.is_file() and mirror_cache_meta.is_file():
             try:
                 prev_meta = json.loads(mirror_cache_meta.read_text(encoding="utf-8"))
+                expected_cache_sha = str(prev_meta.get("cacheSha256") or "").strip().lower() if isinstance(prev_meta, dict) else ""
+                actual_cache_sha = hashlib.sha256(target_cache.read_bytes()).hexdigest().lower() if expected_cache_sha else ""
                 if (
                     isinstance(prev_meta, dict)
                     and prev_meta.get("distro") == distro_key
                     and str(prev_meta.get("sha256") or "").lower() == expected_sha
+                    and expected_cache_sha
+                    and hmac.compare_digest(actual_cache_sha, expected_cache_sha)
                 ):
                     print(f"[Kinetic] Mirror snapshot unchanged ({expected_sha[:19]}...); reusing verified local cache.")
                     cached_rows = self._load_normalized_feed_file_rows(target_cache, source_label="primary")
@@ -6621,10 +6821,9 @@ webhook_secret =
             raise ValueError(f"Mirror payload contained zero patches ({base})")
 
         try:
-            _atomic_write_text(
-                target_cache,
-                json.dumps({"patches": raw_patches}, separators=(",", ":")),
-            )
+            cache_text = json.dumps({"patches": raw_patches, "feedMetadata": payload["feedMetadata"]}, separators=(",", ":"))
+            cache_sha = hashlib.sha256(cache_text.encode("utf-8")).hexdigest()
+            _atomic_write_text(target_cache, cache_text)
             _atomic_write_text(
                 mirror_cache_meta,
                 json.dumps(
@@ -6632,6 +6831,7 @@ webhook_secret =
                         "mirror": base,
                         "distro": distro_key,
                         "sha256": expected_sha,
+                        "cacheSha256": cache_sha,
                         "snapshotSeq": manifest.get("snapshotSeq"),
                         "saved_at": time.time(),
                     },
@@ -6697,7 +6897,7 @@ webhook_secret =
         live_inv = self.probe_host_inventory() if (
             platform.system() != "Windows"
             and not is_test_mode()
-            and not os.environ.get("EXULTIA_SHIM_PATH")
+            and not get_shim_path()
         ) else None
 
         # Allow local JSON file path as primary feed_url too
@@ -6706,14 +6906,42 @@ webhook_secret =
             fp_obj = Path(clean_fp)
             if fp_obj.exists():
                 used_local_primary = True
+                require_strict_local = bool(
+                    (getattr(self, "sideloaded_preferences", None) or {}).get("strict_airgap_metadata")
+                    or os.environ.get("EXULTIA_STRICT_FEED_METADATA") == "1"
+                )
                 try:
                     if fp_obj.suffix.lower() == ".json":
                         local_doc = json.loads(fp_obj.read_text(encoding="utf-8"))
-                        if isinstance(local_doc, dict) and isinstance(local_doc.get("keyDelegation"), dict):
+                        if require_strict_local:
+                            if not isinstance(local_doc, dict) or not isinstance(local_doc.get("feedMetadata"), dict):
+                                raise FeedIntegrityError(f"Airgap local feed '{feed_url}' missing required signed feedMetadata")
+                            local_rows = (
+                                local_doc.get("patches")
+                                or local_doc.get("advisories")
+                                or local_doc.get("bundles")
+                                or local_doc.get("items")
+                                or []
+                            )
+                            loc_meta_key = hashlib.sha256(str(fp_obj.resolve()).encode("utf-8")).hexdigest()[:12]
+                            lm_ok, lm_msg = ProvenanceVerifier.verify_feed_metadata(
+                                local_doc["feedMetadata"],
+                                state_path=self.config_dir / f"feed_seq_{loc_meta_key}.json",
+                                allow_unkeyed=False,
+                                item_ids=[str((r or {}).get("id") or (r or {}).get("cveId") or "") for r in local_rows if isinstance(r, dict)],
+                            )
+                            if not lm_ok:
+                                raise FeedIntegrityError(f"Airgap local feed metadata verification failed: {lm_msg}")
+                        elif isinstance(local_doc, dict) and isinstance(local_doc.get("keyDelegation"), dict):
+                            # Never persist or globally apply keyDelegation from an unverified local file
                             ProvenanceVerifier.verify_and_apply_key_delegation(
                                 local_doc,
                                 state_path=self.config_dir / "trusted_keys.json",
+                                persist=False,
+                                apply_global=False,
                             )
+                except FeedIntegrityError:
+                    raise
                 except Exception:
                     pass
                 rows = self._load_normalized_feed_file_rows(fp_obj, source_label="primary")
@@ -6841,6 +7069,8 @@ webhook_secret =
 
             try:
                 with open_url(req, timeout=35) as response:
+                    if response.status == 204:
+                        raise FeedIntegrityError("Upstream feed returned HTTP 204 No Content (expected signed tuf-feed-v1 envelope)")
                     if response.status == 200:
                         raw_bytes = response.read()
                         enc = str(response.headers.get("Content-Encoding") or "").lower()
@@ -6873,6 +7103,7 @@ webhook_secret =
                             if isinstance(payload, dict) and isinstance(payload.get("feedMetadata"), dict):
                                 m_ok, m_msg = ProvenanceVerifier.verify_feed_metadata(
                                     payload["feedMetadata"],
+                                    expected_feed="vantage-patches",
                                     state_path=self.config_dir / "feed_seq_vantage.json",
                                     allow_unkeyed=False,
                                     item_ids=[str((p or {}).get("id") or "") for p in raw_payload_patches if isinstance(p, dict)],
@@ -6934,6 +7165,22 @@ webhook_secret =
                         gc.collect()
             except urllib.error.HTTPError as http_err:
                 if http_err.code == 304 and cache_file.is_file():
+                    cached_doc = json.loads(cache_file.read_text(encoding="utf-8"))
+                    if isinstance(cached_doc, dict) and isinstance(cached_doc.get("feedMetadata"), dict):
+                        cached_raw_items = cached_doc.get("patches") or cached_doc.get("advisories") or []
+                        cm_ok, cm_msg = ProvenanceVerifier.verify_feed_metadata(
+                            cached_doc["feedMetadata"],
+                            expected_feed="vantage-patches",
+                            state_path=self.config_dir / "feed_seq_vantage.json",
+                            allow_unkeyed=False,
+                            item_ids=[str((p or {}).get("id") or "") for p in cached_raw_items if isinstance(p, dict)],
+                        )
+                        if not cm_ok:
+                            try:
+                                etag_file.unlink(missing_ok=True)
+                            except Exception:
+                                pass
+                            raise FeedIntegrityError(f"Cached feedMetadata verification failed on HTTP 304: {cm_msg}")
                     print("[Kinetic] Feed unchanged (HTTP 304 Not Modified); reusing verified local cache.")
                     cached_rows = self._load_normalized_feed_file_rows(cache_file, source_label="primary")
                     primary_patches = [KineticPatch.from_dict(p, default_feed_source="primary") for p in cached_rows]
@@ -6973,6 +7220,18 @@ webhook_secret =
                     if mirrored:
                         primary_patches = [p for p in mirrored if p.matches_identifier(cve_filter)] if cve_filter else mirrored
                     elif cache_file.is_file():
+                        cached_doc = json.loads(cache_file.read_text(encoding="utf-8"))
+                        if isinstance(cached_doc, dict) and isinstance(cached_doc.get("feedMetadata"), dict):
+                            cached_raw_items = cached_doc.get("patches") or cached_doc.get("advisories") or []
+                            cm_ok, cm_msg = ProvenanceVerifier.verify_feed_metadata(
+                                cached_doc["feedMetadata"],
+                                expected_feed="vantage-patches",
+                                state_path=self.config_dir / "feed_seq_vantage.json",
+                                allow_unkeyed=False,
+                                item_ids=[str((p or {}).get("id") or "") for p in cached_raw_items if isinstance(p, dict)],
+                            )
+                            if not cm_ok:
+                                raise FeedIntegrityError(f"Offline cached feedMetadata verification failed: {cm_msg}")
                         self._emit_notice(f"[Kinetic] Notice: Upstream feed unreachable ({safe_err}). Using cached feed ({cache_file}).\n")
                         cached_rows = self._load_normalized_feed_file_rows(cache_file, source_label="primary")
                         primary_patches = [KineticPatch.from_dict(p, default_feed_source="primary") for p in cached_rows]
@@ -6991,6 +7250,18 @@ webhook_secret =
                 if mirrored:
                     primary_patches = [p for p in mirrored if p.matches_identifier(cve_filter)] if cve_filter else mirrored
                 elif cache_file.is_file():
+                    cached_doc = json.loads(cache_file.read_text(encoding="utf-8"))
+                    if isinstance(cached_doc, dict) and isinstance(cached_doc.get("feedMetadata"), dict):
+                        cached_raw_items = cached_doc.get("patches") or cached_doc.get("advisories") or []
+                        cm_ok, cm_msg = ProvenanceVerifier.verify_feed_metadata(
+                            cached_doc["feedMetadata"],
+                            expected_feed="vantage-patches",
+                            state_path=self.config_dir / "feed_seq_vantage.json",
+                            allow_unkeyed=False,
+                            item_ids=[str((p or {}).get("id") or "") for p in cached_raw_items if isinstance(p, dict)],
+                        )
+                        if not cm_ok:
+                            raise FeedIntegrityError(f"Offline cached feedMetadata verification failed: {cm_msg}")
                     self._emit_notice(f"[Kinetic] Notice: Upstream feed unreachable ({safe_err}). Using cached feed ({cache_file}).\n")
                     cached_rows = self._load_normalized_feed_file_rows(cache_file, source_label="primary")
                     primary_patches = [KineticPatch.from_dict(p, default_feed_source="primary") for p in cached_rows]
@@ -7029,11 +7300,28 @@ webhook_secret =
                             if isinstance(v_payload, list)
                             else v_payload.get("advisories") or v_payload.get("patches") or []
                         )
+                        require_strict_tf = bool(
+                            (getattr(self, "sideloaded_preferences", None) or {}).get("strict_airgap_metadata")
+                            or os.environ.get("EXULTIA_STRICT_FEED_METADATA") == "1"
+                        )
+                        if isinstance(v_payload, dict) and isinstance(v_payload.get("feedMetadata"), dict):
+                            tf_ok, tf_msg = ProvenanceVerifier.verify_feed_metadata(
+                                v_payload["feedMetadata"],
+                                state_path=self.config_dir / "feed_seq_threat_feed.json",
+                                allow_unkeyed=False,
+                                item_ids=[str((vp or {}).get("id") or (vp or {}).get("cveId") or "") for vp in v_raw if isinstance(vp, dict)],
+                            )
+                            if not tf_ok:
+                                raise FeedIntegrityError(f"/api/threat-feed metadata verification failed: {tf_msg}")
+                        elif require_strict_tf or (_is_exultia_origin(vantage_search_url) and not is_test_mode()):
+                            raise FeedIntegrityError("/api/threat-feed response missing required signed tuf-feed-v1 feedMetadata")
                         v_raw = self._merge_same_day_vantage_items(v_raw)
                         for vp in v_raw:
                             kp = KineticPatch.from_dict(vp, default_feed_source="vantage")
                             if kp.matches_identifier(cve_filter):
                                 primary_patches.append(kp)
+            except FeedIntegrityError:
+                raise
             except Exception:
                 pass
 
@@ -7861,8 +8149,8 @@ webhook_secret =
         baseline = self._local_reflex_heal(redacted_cmd, rc, redacted_stderr, os_distro, bins)
 
         if (platform.system() == "Windows" or os.environ.get("EXULTIA_FORCE_LOCAL_REFLEX") == "1") and baseline.get("status") == "healed":
-            baseline["engine"] = "exultia-neural-healer"
-            baseline["neural_destination"] = "exultia-default-relay"
+            baseline["engine"] = "exultia-reflex-core"
+            baseline["neural_destination"] = "local-reflex-zero-egress"
             baseline["heal_source"] = "local_reflex"
             return baseline
 
@@ -8176,7 +8464,7 @@ webhook_secret =
                 or stripped.startswith("test -f /var/run/reboot-required")
                 or stripped.startswith("needs-restarting")
                 or ("RebootRequired" in stripped and "RebootPending" in stripped)
-                or (bool(os.environ.get("EXULTIA_SHIM_PATH")) and not has_actionable_fault)
+                or (bool(get_shim_path()) and not has_actionable_fault)
             )
 
             should_heal = (
@@ -8193,7 +8481,53 @@ webhook_secret =
                 ai_mode = self.get_ai_self_heal_mode()
                 heal_t0 = time.time()
 
-                # Tier 1: Zero-Egress Local Deterministic Reflex Core (safe in off/manual/auto modes)
+                # Respect ai_mode == "off" and "manual" BEFORE running Tier-1 local reflex
+                if ai_mode == "off":
+                    redacted_off, _, _, _ = self._redact_and_tokenize_for_relay(active_cmd, output)
+                    self.log_audit(
+                        "AI_SELF_HEAL",
+                        "POLICY",
+                        "SKIPPED_OFF",
+                        f"[policy=off] rc={res.returncode} | {redacted_off[:160]}",
+                    )
+                    print(f"  [Kinetic Neural Healer] Command failed (rc={res.returncode}). AI Self-Healing is disabled (policy=off).")
+                    return (res.returncode, output)
+
+                if ai_mode == "manual":
+                    redacted_man, _, _, _ = self._redact_and_tokenize_for_relay(active_cmd, output)
+                    if not sys.stdin or not sys.stdin.isatty():
+                        self.log_audit(
+                            "AI_SELF_HEAL",
+                            "POLICY",
+                            "SKIPPED_MANUAL",
+                            f"[policy=manual | non-interactive] rc={res.returncode} | {redacted_man[:160]}",
+                        )
+                        print(
+                            "  [Kinetic Neural Healer] [MANUAL POLICY] Non-interactive session and policy=manual; "
+                            "skipping local reflex & outbound AI self-heal. Run `xul self-heal --mode auto` to enable auto-approval."
+                        )
+                        return (res.returncode, output)
+                    try:
+                        ans_reflex = input("  [Kinetic Reflex Core] [MANUAL POLICY] Attempt local deterministic self-correction? [y/N]: ").strip().lower()
+                    except EOFError:
+                        self.log_audit(
+                            "AI_SELF_HEAL",
+                            "POLICY",
+                            "SKIPPED_MANUAL",
+                            f"[policy=manual | non-interactive] rc={res.returncode} | {redacted_man[:160]}",
+                        )
+                        return (res.returncode, output)
+                    if ans_reflex not in ("y", "yes"):
+                        self.log_audit(
+                            "AI_SELF_HEAL",
+                            "POLICY",
+                            "DECLINED",
+                            f"[policy=manual | operator-declined] rc={res.returncode} | {redacted_man[:160]}",
+                        )
+                        print("  [Kinetic Reflex Core] Operator declined self-heal; aborting.")
+                        return (res.returncode, output)
+
+                # Tier 1: Zero-Egress Local Deterministic Reflex Core
                 if os.environ.get("EXULTIA_DISABLE_LOCAL_REFLEX") != "1":
                     host_distro = self.detect_host_os()
                     bins, _ = self._probe_host_binaries(active_cmd)
@@ -8717,7 +9051,7 @@ webhook_secret =
             getattr(self, "allow_synthetic_lab", False)
             or getattr(getattr(self, "policy", None), "allow_synthetic_lab", False)
             or getattr(self.get_patch_policy(), "allow_synthetic_lab", False)
-            or os.environ.get("EXULTIA_ALLOW_SYNTHETIC_LAB") == "1"
+            or (not getattr(sys, "frozen", False) and os.environ.get("EXULTIA_ALLOW_SYNTHETIC_LAB") == "1")
         )
         if (
             getattr(patch, "is_synthetic", False)
@@ -8726,8 +9060,8 @@ webhook_secret =
             msg = f"Refusing synthetic/demo advisory {snap_cve_key} in production mode (pass --allow-synthetic-lab for lab use)"
             if not quiet:
                 print(f"[Kinetic Security Gate] [SYNTHETIC_REJECTED] {msg}")
-            self.log_audit("SYNTHETIC_REJECTED", snap_cve_key, "UNSUPPORTED", msg, (time.time() - t0) * 1000)
             if not dry_run:
+                self.log_audit("SYNTHETIC_REJECTED", snap_cve_key, "UNSUPPORTED", msg, (time.time() - t0) * 1000)
                 self.record_eval_outcome(patch, "UNSUPPORTED", msg)
             return False
 
@@ -8735,8 +9069,8 @@ webhook_secret =
         prov_ok, prov_msg = ProvenanceVerifier.verify_patch(patch)
         if not prov_ok:
             print(f"[Kinetic Security Gate] [FAIL] Provenance/Attestation verification failed for {snap_cve_key}: {prov_msg}")
-            self.log_audit("PROVENANCE_REJECTED", snap_cve_key, "FAILED", prov_msg, (time.time() - t0) * 1000)
             if not dry_run:
+                self.log_audit("PROVENANCE_REJECTED", snap_cve_key, "FAILED", prov_msg, (time.time() - t0) * 1000)
                 self.record_eval_outcome(patch, "PROVENANCE_REJECTED", prov_msg)
             return False
 
@@ -8762,15 +9096,15 @@ webhook_secret =
                 print(f"[Kinetic Semantic Gate] [{state_tag}] {snap_cve_key}: {reason_msg}")
             if state_tag in ("UNSUPPORTED", "INSUFFICIENT_EVIDENCE"):
                 self._print_operator_guidance(patch, state_tag, quiet=quiet)
-            self.log_audit("SEMANTIC_GATE", snap_cve_key, state_tag, reason_msg, (time.time() - t0) * 1000)
             if not dry_run:
+                self.log_audit("SEMANTIC_GATE", snap_cve_key, state_tag, reason_msg, (time.time() - t0) * 1000)
                 self.record_eval_outcome(patch, state_tag, reason_msg)
             return False
         if not sem_res["passed"]:
             reason_msg = "; ".join(sem_res.get("reasons") or ["Semantic validation rejected payload"])
             print(f"[Kinetic Semantic Gate] [REJECTED/FAILED] {snap_cve_key}: {reason_msg}")
-            self.log_audit("SEMANTIC_REJECTED", snap_cve_key, "FAILED", reason_msg, (time.time() - t0) * 1000)
             if not dry_run:
+                self.log_audit("SEMANTIC_REJECTED", snap_cve_key, "FAILED", reason_msg, (time.time() - t0) * 1000)
                 self.record_eval_outcome(patch, "SEMANTIC_REJECTED", reason_msg)
             return False
 
@@ -8810,10 +9144,17 @@ webhook_secret =
                             valid_inds.append(str(net))
                     except ValueError:
                         continue
+                if not valid_inds:
+                    if not quiet:
+                        print(f"[Kinetic] [INSUFFICIENT_EVIDENCE] No valid global IPv4 indicators in {snap_cve_key}; skipping Windows firewall rule.")
+                    if not dry_run:
+                        self.log_audit("SEMANTIC_GATE", snap_cve_key, "INSUFFICIENT_EVIDENCE", "No valid global IPv4 indicators for Windows blocklist", (time.time() - t0) * 1000)
+                        self.record_eval_outcome(patch, "INSUFFICIENT_EVIDENCE", "No valid global IPv4 indicators")
+                    return False
                 win_list = win_block_dir / f"ipsum-{day_tag}.list"
                 if not dry_run:
                     win_list.write_text("\n".join(valid_inds) + "\n", encoding="utf-8")
-                remote_ips = ",".join(valid_inds[:50]) if valid_inds else "203.0.113.254"
+                remote_ips = ",".join(valid_inds[:50])
                 rule_in = f"Exultia-Vantage-IPSum-In-{safe_day_tag}"
                 rule_out = f"Exultia-Vantage-IPSum-Out-{safe_day_tag}"
                 patch.hot_mitigation.commands = [
@@ -8882,46 +9223,55 @@ webhook_secret =
                             tf_ips.append(ip_c)
                         continue
                     if re.match(r"^[a-fA-F0-9]{32,64}$", raw_ioc):
-                        tf_hashes.append(raw_ioc.lower())
                         continue
                     dom_c = _extract_domain_from_indicator(raw_ioc)
                     if dom_c and dom_c not in tf_domains:
                         tf_domains.append(dom_c)
+                if not tf_ips and not tf_domains:
+                    if not quiet:
+                        print(f"[Kinetic] [INSUFFICIENT_EVIDENCE] No valid ThreatFox C2 IPs or domains in {snap_cve_key}; skipping Windows blocklist.")
+                    if not dry_run:
+                        self.log_audit("SEMANTIC_GATE", snap_cve_key, "INSUFFICIENT_EVIDENCE", "No valid ThreatFox C2 IPs or domains", (time.time() - t0) * 1000)
+                        self.record_eval_outcome(patch, "INSUFFICIENT_EVIDENCE", "No valid ThreatFox C2 IPs or domains")
+                    return False
                 win_list = win_block_dir / f"threatfox-{day_tag}.iocs"
                 sinkhole_file = win_block_dir / f"threatfox-{day_tag}.hosts"
-                hash_file = win_block_dir / f"threatfox-{day_tag}.sha256"
                 marker_begin = f"# BEGIN EXULTIA-THREATFOX-{day_tag}"
                 marker_end = f"# END EXULTIA-THREATFOX-{day_tag}"
                 sinkhole_lines = [marker_begin] + [f"0.0.0.0 {d}" for d in tf_domains[:300]] + [marker_end]
                 if not dry_run:
                     win_list.write_text("\n".join(inds) + "\n", encoding="utf-8")
-                    if tf_hashes:
-                        hash_file.write_text("\n".join(tf_hashes) + "\n", encoding="utf-8")
                     sinkhole_file.write_text("\n".join(sinkhole_lines) + "\n", encoding="utf-8")
-                remote_ips = ",".join(tf_ips[:50]) if tf_ips else "203.0.113.254"
                 rule_in = f"Exultia-Vantage-ThreatFox-In-{safe_day_tag}"
                 rule_out = f"Exultia-Vantage-ThreatFox-Out-{safe_day_tag}"
-                patch.hot_mitigation.commands = [
-                    f'netsh advfirewall firewall delete rule name="{rule_in}" >nul 2>&1 || ver >nul',
-                    f'netsh advfirewall firewall delete rule name="{rule_out}" >nul 2>&1 || ver >nul',
-                    f'netsh advfirewall firewall add rule name="{rule_in}" dir=in action=block remoteip={remote_ips}',
-                    f'netsh advfirewall firewall add rule name="{rule_out}" dir=out action=block remoteip={remote_ips}',
-                    'ipconfig /flushdns >nul 2>&1',
-                ]
+                tf_cmds: List[str] = []
+                if tf_ips:
+                    remote_ips = ",".join(tf_ips[:50])
+                    tf_cmds.extend([
+                        f'netsh advfirewall firewall delete rule name="{rule_in}" >nul 2>&1 || ver >nul',
+                        f'netsh advfirewall firewall delete rule name="{rule_out}" >nul 2>&1 || ver >nul',
+                        f'netsh advfirewall firewall add rule name="{rule_in}" dir=in action=block remoteip={remote_ips}',
+                        f'netsh advfirewall firewall add rule name="{rule_out}" dir=out action=block remoteip={remote_ips}',
+                    ])
+                tf_cmds.append('ipconfig /flushdns >nul 2>&1')
+                patch.hot_mitigation.commands = tf_cmds
                 patch.hot_mitigation.verification_command = (
                     f'if exist "{win_list}" (if exist "{sinkhole_file}" (exit /b 0) else (exit /b 1)) else (exit /b 1)'
                 )
                 patch.hot_mitigation.rollback_command = (
-                    f'netsh advfirewall firewall delete rule name="{rule_in}" >nul 2>&1 & '
-                    f'netsh advfirewall firewall delete rule name="{rule_out}" >nul 2>&1 & '
-                    f'if exist "{win_list}" del /f /q "{win_list}" & '
-                    f'if exist "{sinkhole_file}" del /f /q "{sinkhole_file}" & '
-                    f'if exist "{hash_file}" del /f /q "{hash_file}"'
+                    (
+                        f'netsh advfirewall firewall delete rule name="{rule_in}" >nul 2>&1 & '
+                        f'netsh advfirewall firewall delete rule name="{rule_out}" >nul 2>&1 & '
+                        if tf_ips
+                        else ""
+                    )
+                    + f'if exist "{win_list}" del /f /q "{win_list}" & '
+                    + f'if exist "{sinkhole_file}" del /f /q "{sinkhole_file}"'
                 )
 
         if (
             platform.system() == "Linux"
-            and not os.environ.get("EXULTIA_SHIM_PATH")
+            and not get_shim_path()
             and patch.package_upgrade
             and patch.hot_mitigation
             and patch.hot_mitigation.commands
@@ -8963,8 +9313,8 @@ webhook_secret =
             msg = f"Strict primitives mode enabled; refusing shell-only patch {snap_cve_key}"
             if not quiet:
                 print(f"[Kinetic Security Gate] [UNSUPPORTED] {msg}")
-            self.log_audit("STRICT_PRIMITIVES_REJECTED", snap_cve_key, "UNSUPPORTED", msg, (time.time() - t0) * 1000)
             if not dry_run:
+                self.log_audit("STRICT_PRIMITIVES_REJECTED", snap_cve_key, "UNSUPPORTED", msg, (time.time() - t0) * 1000)
                 self.record_eval_outcome(patch, "UNSUPPORTED", msg)
             return False
 
@@ -8997,7 +9347,7 @@ webhook_secret =
         if dry_run:
             if not quiet:
                 print(f"[Kinetic] [DRY-RUN] Previewing {len(patch.hot_mitigation.commands)} mitigation command(s) (zero snapshot/host mutation)...")
-            if patch_primitives and not is_test_mode() and not os.environ.get("EXULTIA_SHIM_PATH"):
+            if patch_primitives and not is_test_mode() and not get_shim_path():
                 prim_res = _primitives.execute_primitives(
                     patch_primitives,
                     dry_run=True,
@@ -9040,7 +9390,7 @@ webhook_secret =
         prim_rollback_records: List[Dict[str, Any]] = []
         v_code, v_out = (0, "")
 
-        if patch_primitives and not is_test_mode() and not os.environ.get("EXULTIA_SHIM_PATH"):
+        if patch_primitives and not is_test_mode() and not get_shim_path():
             prim_res = _primitives.execute_primitives(
                 patch_primitives,
                 dry_run=False,
@@ -9396,7 +9746,6 @@ webhook_secret =
                     f"[Kinetic] [DRY-RUN] Would roll back {len(target_snaps)} snapshot(s) for "
                     f"{target_snaps[0].cve_id} (zero disk/host mutation)."
                 )
-            self.log_audit("ROLLBACK", target_snaps[0].cve_id, "DRY_RUN", f"Would roll back {len(target_snaps)} snapshot(s)", 0.0)
             return True
 
         if not quiet:
@@ -9433,6 +9782,9 @@ webhook_secret =
                     or "requires distro transaction rollback" in rb_low
                     or "restore previous" in rb_low
                     or "irreversible_package_upgrade" in rb_low
+                    or "dnf history undo" in rb_low
+                    or "bectl activate" in rb_low
+                    or "automated package downgrade unavailable" in rb_low
                     or bool(re.match(r"^\s*write-output\b", rb_low))
                     or (
                         getattr(snap, "rollback_class", "") == "package_transaction"
@@ -9492,6 +9844,15 @@ webhook_secret =
                 except Exception as e:
                     print(f"[Kinetic] Error restoring file {snap.target_path}: {e}")
                     success = False
+            elif snap.backup_path and not Path(snap.backup_path).exists() and snap.sha256_pre != "EMPTY_OR_NON_EXISTENT" and not str(snap.target_path).startswith("pkg:"):
+                if not quiet:
+                    print(f"[Kinetic] [FAIL] Snapshot backup file missing for {snap.target_path}: {snap.backup_path}")
+                success = False
+            elif not prim_rb_handled and (not snap.rollback_command or snap.rollback_command == "true") and not snap.backup_path and snap.sha256_pre != "EMPTY_OR_NON_EXISTENT":
+                rollback_unsupported = True
+                success = False
+                if not quiet:
+                    print(f"[Kinetic] [UNSUPPORTED] No backup file, primitive records, or rollback command for {snap.cve_id}.")
             elif snap.sha256_pre == "EMPTY_OR_NON_EXISTENT":
                 try:
                     if Path(snap.target_path).exists():
@@ -9615,10 +9976,13 @@ webhook_secret =
             succeeded_cves: Set[str] = set()
             for idx, cve in enumerate(ordered_cves, 1):
                 snaps_for_cve = list(reversed(grouped_by_cve[cve]))
-                if self.rollback_patch(cve_id=cve, _target_snaps=snaps_for_cve, _skip_save=True):
+                prev_statuses = [s.status for s in snaps_for_cve]
+                rb_ok = self.rollback_patch(cve_id=cve, _target_snaps=snaps_for_cve, _skip_save=True)
+                if any(s.status != old_st for s, old_st in zip(snaps_for_cve, prev_statuses)):
+                    self._batch_dirty_snaps += 1
+                if rb_ok:
                     rolled += 1
                     succeeded_cves.add(str(cve).upper())
-                    self._batch_dirty_snaps += 1
                 if quiet_mode and not quiet_output and (idx % 500 == 0 or idx == total):
                     print(f"  [Rollback Progress] {idx}/{total} reverted...")
             for lp in list(self.livepatch_engine.get_active_livepatches()):
@@ -9632,8 +9996,12 @@ webhook_secret =
             if staged_recs and succeeded_cves:
                 changed_st = False
                 for sr in staged_recs:
-                    sr_id = str(getattr(sr, "cve_id", "") or getattr(sr, "patch_id", "") or "").upper()
-                    if sr.status in ("applied", "applied_reboot_scheduled") and sr_id in succeeded_cves:
+                    sr_cve = str(getattr(sr, "cve_id", "") or "").upper()
+                    sr_pid = str(getattr(sr, "patch_id", "") or "").upper()
+                    if sr.status in ("applied", "applied_reboot_scheduled") and (
+                        (sr_cve and sr_cve in succeeded_cves)
+                        or (sr_pid and sr_pid in succeeded_cves)
+                    ):
                         sr.status = "staged"
                         changed_st = True
                 if changed_st:
@@ -9694,7 +10062,7 @@ webhook_secret =
         live_inv = self.probe_host_inventory() if (
             platform.system() != "Windows"
             and not is_test_mode()
-            and not os.environ.get("EXULTIA_SHIM_PATH")
+            and not get_shim_path()
         ) else None
 
         state_sig = ""
@@ -9972,7 +10340,8 @@ webhook_secret =
                     prov_ok, prov_msg = ProvenanceVerifier.verify_patch(p)
                     if not prov_ok:
                         print(f"[Kinetic Upgrade] [PROVENANCE_REJECTED] {p.cve_id}: {prov_msg}")
-                        self.log_audit("PROVENANCE_REJECTED", p.cve_id, "FAILED", prov_msg, 0.0)
+                        if not dry_run:
+                            self.log_audit("PROVENANCE_REJECTED", p.cve_id, "FAILED", prov_msg, 0.0)
                         continue
                     sem_cmds = list(p.hot_mitigation.commands or []) if p.hot_mitigation else []
                     if not sem_cmds and p.package_upgrade and p.package_upgrade.upgrade_command:
@@ -9988,12 +10357,14 @@ webhook_secret =
                     if not sem_check["passed"] or sem_check.get("resultingState") in ("NOT_APPLICABLE", "INSUFFICIENT_EVIDENCE", "UNSUPPORTED"):
                         sem_msg = "; ".join(sem_check.get("reasons") or [f"Semantic state {sem_check.get('resultingState')} rejected bundle"])
                         print(f"[Kinetic Upgrade] [SEMANTIC_REJECTED] {p.cve_id}: {sem_msg}")
-                        self.log_audit("SEMANTIC_REJECTED", p.cve_id, "FAILED", sem_msg, 0.0)
+                        if not dry_run:
+                            self.log_audit("SEMANTIC_REJECTED", p.cve_id, "FAILED", sem_msg, 0.0)
                         continue
                     if getattr(self, "strict_primitives", False) and not getattr(p, "primitives", None):
                         msg_sp = f"strict_primitives enabled; refusing raw shell upgrade for {p.cve_id}"
                         print(f"[Kinetic Upgrade] [STRICT_PRIMITIVES_REJECTED] {msg_sp}")
-                        self.log_audit("STRICT_PRIMITIVES_REJECTED", p.cve_id, "BLOCKED", msg_sp, 0.0)
+                        if not dry_run:
+                            self.log_audit("STRICT_PRIMITIVES_REJECTED", p.cve_id, "BLOCKED", msg_sp, 0.0)
                         continue
 
                 upgrade_cmd = ""
@@ -10020,7 +10391,7 @@ webhook_secret =
                     platform.system() == "Linux"
                     and not dry_run
                     and not is_test_mode()
-                    and not os.environ.get("EXULTIA_SHIM_PATH")
+                    and not get_shim_path()
                 ):
                     if not self._is_package_installed_on_host(target_os, pkg_name):
                         print(f"[Kinetic Upgrade] Skipping {p.cve_id} ({pkg_name}): package not installed on host.")
