@@ -849,6 +849,7 @@ class KineticDaemon:
         self.engine._daemon_dry_run = bool(self.dry_run)
 
         applied_count = 0
+        attempted_count = 0
         drift_reverted_count = 0
         os_patch_applied = 0
         klp_verified_new = 0
@@ -1016,6 +1017,10 @@ class KineticDaemon:
                         for patch in evaluable_hotfixes:
                             success = self.engine.apply_patch(patch, dry_run=self.dry_run)
                             if success:
+                                last_ev = getattr(self.engine, "_last_apply_evidence_state", None)
+                                if not self.dry_run and last_ev == "REMEDIATION_ATTEMPTED":
+                                    attempted_count += 1
+                                    continue
                                 applied_count += 1
                                 if not self.dry_run:
                                     target_svcs = self._infer_target_services(patch)
@@ -1042,6 +1047,10 @@ class KineticDaemon:
                     for patch in evaluable_hotfixes:
                         success = self.engine.apply_patch(patch, dry_run=self.dry_run)
                         if success:
+                            last_ev = getattr(self.engine, "_last_apply_evidence_state", None)
+                            if not self.dry_run and last_ev == "REMEDIATION_ATTEMPTED":
+                                attempted_count += 1
+                                continue
                             applied_count += 1
                             if not self.dry_run:
                                 target_svcs = self._infer_target_services(patch)
@@ -1110,6 +1119,7 @@ class KineticDaemon:
                 klp_str = " | 0 kernel livepatches applied"
         else:
             klp_str = ""
+        attempted_suffix = f" ({attempted_count} already at latest candidate)" if attempted_count > 0 else ""
         if self.dry_run:
             print(
                 f"[Kinetic Daemon] [DRY-RUN] Cycle complete. Would apply {applied_count} hotfixes{klp_str} | "
@@ -1117,7 +1127,7 @@ class KineticDaemon:
             )
         else:
             print(
-                f"[Kinetic Daemon] Cycle complete. Applied {applied_count} hotfixes{klp_str} | "
+                f"[Kinetic Daemon] Cycle complete. Applied {applied_count} hotfixes{attempted_suffix}{klp_str} | "
                 f"Applied {os_patch_applied} OS patches | Reconciled {drift_reverted_count} drifted controls."
             )
         if not self.dry_run and not locals().get("_fatal_cycle_error", False):

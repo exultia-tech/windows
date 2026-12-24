@@ -3,6 +3,7 @@ Core remediation synthesis, snapshotting, OS patch staging, off-peak scheduling,
 and deterministic rollback engine.
 """
 
+import gc
 import os
 import re
 import select
@@ -1946,7 +1947,7 @@ webhook_secret =
             "AI_SELF_HEAL",
             "CANARY_HEALTH_BREACH",
             "POST_REBOOT_VERIFY",
-            "STAGE_PATCH_",
+            "STAGE_PATCH",
             "SEMANTIC_REJECTED",
             "STRICT_PRIMITIVES_REJECTED",
         )):
@@ -2042,7 +2043,7 @@ webhook_secret =
             )
             if ev_state in state_counts:
                 state_counts[ev_state] += 1
-            components.append({
+            comp_obj: Dict[str, Any] = {
                 "bom-ref": comp_ref,
                 "type": comp_type,
                 "category": category,
@@ -2056,7 +2057,6 @@ webhook_secret =
                 "fbomId": getattr(rec, "fbom_id", "") or f"FBOM-{rec.patch_id}",
                 "shortTech": getattr(rec, "short_tech", "core"),
                 "expressionRuleId": getattr(rec, "expression_rule_id", ""),
-                "fixSummary": getattr(rec, "fix_summary", "") or rec.title,
                 "title": rec.title,
                 "osDistro": rec.os_distro,
                 "status": rec.status,
@@ -2064,18 +2064,21 @@ webhook_secret =
                 "requiresReboot": rec.requires_reboot,
                 "preRebootKernel": getattr(rec, "pre_reboot_kernel", None),
                 "verifiedAt": getattr(rec, "verified_at", None),
-                "beforeState": getattr(rec, "before_state", None),
-                "afterState": getattr(rec, "after_state", None),
                 "feedSource": rec.feed_source,
                 "stagedAt": rec.staged_at,
                 "appliedAt": rec.applied_at,
-                "verificationCommand": rec.verification_command,
-                "rollbackCommand": rec.rollback_command,
                 "provenance": {
                     "feedSource": rec.feed_source,
                     "observedOnEndpoint": True,
                 },
-            })
+            }
+            if rec.status != "staged":
+                comp_obj["fixSummary"] = getattr(rec, "fix_summary", "") or rec.title
+                comp_obj["beforeState"] = getattr(rec, "before_state", None)
+                comp_obj["afterState"] = getattr(rec, "after_state", None)
+                comp_obj["verificationCommand"] = rec.verification_command
+                comp_obj["rollbackCommand"] = rec.rollback_command
+            components.append(comp_obj)
 
         # 2. Open-Source Kernel Livepatch / Runtime Guard Components
         for lp in livepatches:
@@ -2116,7 +2119,7 @@ webhook_secret =
             )
             if snap_ev in state_counts:
                 state_counts[snap_ev] += 1
-            components.append({
+            snap_obj: Dict[str, Any] = {
                 "bom-ref": snap_ref,
                 "type": "cryptographic-asset",
                 "category": "state-snapshot",
@@ -2127,13 +2130,15 @@ webhook_secret =
                 "evidenceState": snap_ev,
                 "rollbackClass": getattr(snap, "rollback_class", "config_file"),
                 "rollbackDurationMs": getattr(snap, "rollback_duration_ms", None),
-                "beforeState": getattr(snap, "before_state", None),
-                "afterState": getattr(snap, "after_state", None),
                 "hashes": hashes,
                 "createdAt": snap.created_at,
-                "rollbackCommand": snap.rollback_command,
-                "verificationCommand": snap.verification_command,
-            })
+            }
+            if not (snap_ev == "REMEDIATION_ATTEMPTED" and snap.target_path == "system:runtime"):
+                snap_obj["beforeState"] = getattr(snap, "before_state", None)
+                snap_obj["afterState"] = getattr(snap, "after_state", None)
+                snap_obj["rollbackCommand"] = snap.rollback_command
+                snap_obj["verificationCommand"] = snap.verification_command
+            components.append(snap_obj)
 
         # 4. Chronological Activity Log Entries (CBOM Activity Stream)
         activities: List[Dict[str, Any]] = []
@@ -2263,6 +2268,8 @@ webhook_secret =
             except Exception:
                 pass
 
+        del serialized_cbom
+        gc.collect()
         return cbom_doc
 
     def record_audit_entry(self, action: str, details: Any, cve_id: str = "SYSTEM"):
@@ -3239,6 +3246,7 @@ webhook_secret =
             distros = patch_or_dict.get("affectedDistros") or ([patch_or_dict["os"]] if patch_or_dict.get("os") else [])
             short_tech = str(patch_or_dict.get("shortTech") or "").strip().lower()
             rule_id = str(patch_or_dict.get("expressionRuleId") or "").strip().upper()
+            title_str = str(patch_or_dict.get("title") or "").strip()
             aff_pkgs = patch_or_dict.get("affectedPackages") or []
             t2 = ((patch_or_dict.get("remediationTier") or {}).get("tier2_packageUpgrade") or {}) if isinstance(patch_or_dict.get("remediationTier"), dict) else {}
             pkg_name = str(t2.get("packageName") or patch_or_dict.get("packageName") or (aff_pkgs[0] if aff_pkgs else "")).strip()
@@ -3247,6 +3255,7 @@ webhook_secret =
             distros = getattr(patch_or_dict, "affected_distros", None) or []
             short_tech = str(getattr(patch_or_dict, "short_tech", "") or "").strip().lower()
             rule_id = str(getattr(patch_or_dict, "expression_rule_id", "") or "").strip().upper()
+            title_str = str(getattr(patch_or_dict, "title", "") or "").strip()
             aff_pkgs = getattr(patch_or_dict, "affected_packages", None) or []
             pu = getattr(patch_or_dict, "package_upgrade", None)
             pkg_name = str((pu.package_name if pu and pu.package_name else "") or (aff_pkgs[0] if aff_pkgs else "")).strip()
@@ -3275,6 +3284,46 @@ webhook_secret =
         if not is_linux_os:
             if rule_id in linux_only_rules or rule_id.startswith("EXPR-KERNEL-") or rule_id.endswith(("-LIBC6", "-SYSTEMD", "-NFTABLES", "-CONTAINERD")):
                 return (False, f"N/A: Linux kernel/systemd/glibc subsystem advisory ({rule_id})")
+
+        if (
+            is_linux_os
+            and (rule_id == "EXPR-KERNEL-VENDOR-PACKAGE-UPGRADE" or short_tech == "kernel")
+            and os.environ.get("KINETIC_TEST_MODE") != "1"
+            and title_str
+        ):
+            _fl_m = re.search(r"linux\s+kernel\s*\(([^)]+)\)", title_str, re.IGNORECASE)
+            if _fl_m:
+                _flavor_raw = _fl_m.group(1).strip()
+                _flavor_low = _flavor_raw.lower()
+                _spec_flavors = {
+                    "xilinx": ("xilinx",),
+                    "nvidia": ("nvidia",),
+                    "azure": ("azure",),
+                    "aws": ("aws",),
+                    "gcp": ("gcp", "gke"),
+                    "gke": ("gke", "gcp"),
+                    "oracle": ("oracle",),
+                    "oem": ("oem",),
+                    "raspi": ("raspi",),
+                    "raspberry pi": ("raspi",),
+                    "intel iotg": ("intel-iotg", "iotg"),
+                    "iotg": ("iotg",),
+                    "ibm": ("ibm",),
+                    "bluefield": ("bluefield",),
+                    "starfive": ("starfive",),
+                    "mtk": ("mtk",),
+                    "qcom": ("qcom",),
+                    "realtime": ("realtime", "rt"),
+                    "lowlatency": ("lowlatency",),
+                    "fips": ("fips",),
+                    "kvm": ("kvm",),
+                    "tegra": ("tegra",),
+                }
+                _req_tokens = _spec_flavors.get(_flavor_low)
+                if _req_tokens:
+                    _running_rel = str(platform.release() or "").lower()
+                    if _running_rel and not any(tok in _running_rel for tok in _req_tokens):
+                        return (False, f"N/A: specialized kernel flavor ({_flavor_raw}) does not match running kernel {_running_rel}")
 
         if is_win_os:
             is_live_win_host = (
@@ -6448,6 +6497,11 @@ webhook_secret =
         distro_key = (str(os_distro or "").strip().lower() or "all")
         if distro_key in ("windows-server", "win32", "ws2019", "ws2022", "ws2025"):
             distro_key = "windows"
+        elif distro_key in (
+            "almalinux", "rhel", "centos", "centos-stream", "oracle-linux",
+            "ol", "cloudlinux", "amazon-linux", "amzn", "fedora",
+        ) and "rocky" in feeds_map:
+            distro_key = "rocky"
         if distro_key not in feeds_map:
             distro_key = "all"
         feed_entry = feeds_map.get(distro_key) or feeds_map.get("all")
@@ -6554,7 +6608,11 @@ webhook_secret =
             pass
 
         print(f"[Kinetic] Verified {len(raw_patches)} Vantage patches from mirror {base} (seq={manifest.get('snapshotSeq')}).")
-        return [KineticPatch.from_dict(p, default_feed_source="primary") for p in raw_patches]
+        result_patches = [KineticPatch.from_dict(p, default_feed_source="primary") for p in raw_patches]
+        del raw_patches
+        del payload
+        gc.collect()
+        return result_patches
 
     def _emit_notice(self, message: str) -> None:
         """
@@ -6836,6 +6894,7 @@ webhook_secret =
                         primary_patches = [KineticPatch.from_dict(p, default_feed_source="primary") for p in raw_patches]
                         del raw_patches
                         del payload
+                        gc.collect()
             except urllib.error.HTTPError as http_err:
                 if http_err.code == 304 and cache_file.is_file():
                     print("[Kinetic] Feed unchanged (HTTP 304 Not Modified); reusing verified local cache.")
@@ -8601,6 +8660,7 @@ webhook_secret =
         state capture, atomic snapshotting, and fail-closed verification + rollback.
         """
         t0 = time.time()
+        self._last_apply_evidence_state: Optional[str] = None
         quiet = bool(getattr(self, "_batch_quiet", False))
         snap_cve_key = patch.id if str(patch.id or "").upper().startswith(("OSP-", "ARG-")) else patch.cve_id
         tech_label = f"{getattr(patch, 'short_tech', 'core')} ({getattr(patch, 'technology', 'System Core')})"
@@ -9227,6 +9287,7 @@ webhook_secret =
             self.log_audit("APPLY", snap_cve_key, final_ev_state, audit_detail, latency)
             if not dry_run:
                 self.record_eval_outcome(patch, final_ev_state)
+            self._last_apply_evidence_state = final_ev_state
             return True
         else:
             print(f"[Kinetic] [FAILED] Verification Gate FAILED for {snap_cve_key} ({v_out}). Initiating atomic class-scoped rollback [{rb_class}]...")
@@ -9328,6 +9389,8 @@ webhook_secret =
                 rb_low = str(snap.rollback_command).strip().lower()
                 is_noop_pkg_rb = (
                     "requires distro package manager transaction rollback" in rb_low
+                    or "requires distro package downgrade" in rb_low
+                    or "requires distro transaction rollback" in rb_low
                     or (
                         getattr(snap, "rollback_class", "") == "package_transaction"
                         and bool(re.match(r"^\s*(?:echo|printf|:|true)\b", rb_low))

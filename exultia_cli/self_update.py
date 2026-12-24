@@ -1379,11 +1379,33 @@ class SelfUpdater:
             if external_replace_detected:
                 if self._initial_binary_sha256 and not hmac.compare_digest(self._initial_binary_sha256, staged_sha):
                     from_sha = self._initial_binary_sha256
-                self._record_audit(
-                    "SELF_UPDATE_BACKUP_PRESERVED",
-                    "WARN",
-                    f"Target binary already matched staged SHA-256 ({staged_sha[:16]}...); refusing to overwrite existing .prev backup.",
-                )
+                    self._record_audit(
+                        "SELF_UPDATE_BACKUP_PRESERVED",
+                        "WARN",
+                        f"Target binary already matched staged SHA-256 ({staged_sha[:16]}...); refusing to overwrite existing .prev backup.",
+                    )
+                else:
+                    self._record_audit(
+                        "SELF_UPDATE_ALREADY_ON_DISK",
+                        "WARN",
+                        f"Target binary and initial process image already match staged SHA-256 ({staged_sha[:16]}...); skipping redundant swap to preserve .prev and pending_update.json.",
+                    )
+                    state = self.load_state()
+                    state["last_result"] = f"already_installed_on_disk:{remote_ver}"
+                    self.save_state(state)
+                    return {
+                        "status": "already_installed_on_disk",
+                        "updated": False,
+                        "from_version": self.current_version,
+                        "to_version": remote_ver,
+                        "binary_path": str(self.target_binary),
+                        "from_sha256": self._initial_binary_sha256 or disk_from_sha,
+                        "to_sha256": staged_sha,
+                        "dsse_key_id": dsse_detail.get("keyId"),
+                        "smoke_test": smoke_msg,
+                        "mirror": mirror_base,
+                        "restart_required": True,
+                    }
 
             # 6. Atomic swap + backup + pending_update.json
             backup_path = self._swap_binary_atomically(
