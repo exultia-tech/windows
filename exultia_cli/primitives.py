@@ -1746,10 +1746,40 @@ def _exec_service_reload(params: dict[str, Any], *, dry_run: bool) -> PrimitiveE
         )
 
     if not has_init:
+        running_matches: list[str] = []
+        target_names: set[str] = set()
+        for svc in clean_services:
+            base = svc.lower().removesuffix(".service").strip()
+            if not base:
+                continue
+            target_names.add(base)
+            if base == "ssh":
+                target_names.add("sshd")
+            elif base == "sshd":
+                target_names.add("ssh")
+        proc_dir = Path("/proc")
+        if proc_dir.is_dir() and target_names:
+            for entry in proc_dir.iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip().lower()
+                except OSError:
+                    continue
+                if comm in target_names and comm not in running_matches:
+                    running_matches.append(comm)
+        if not running_matches:
+            return PrimitiveExecutionResult(
+                ok=True,
+                primitive_type="service.reload",
+                summary=f"No supported init system and no running process matched {clean_services}; reload not needed",
+                verified=True,
+                state_hint=None,
+            )
         return PrimitiveExecutionResult(
             ok=True,
             primitive_type="service.reload",
-            summary="No supported init system available; service reload skipped",
+            summary=f"No supported init system available; matching process(es) still running: {running_matches}",
             verified=False,
             state_hint=None,
         )

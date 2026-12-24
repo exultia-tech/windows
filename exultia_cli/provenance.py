@@ -764,7 +764,7 @@ class ProvenanceVerifier:
         re.compile(r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:"),
         re.compile(r"(?:curl|wget|fetch)\s+[^|\n]*\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b", re.IGNORECASE),
         re.compile(r"/dev/(?:tcp|udp)/[0-9a-zA-Z._-]+/\d+", re.IGNORECASE),
-        re.compile(r"\b(?:nc|ncat|netcat|socat)\b[^\n]*\s+(?:-e|EXEC:)", re.IGNORECASE),
+        re.compile(r"\b(?:nc|ncat|netcat|socat)\b[^;\n|&]*\s+(?:-e|EXEC:)", re.IGNORECASE),
         re.compile(r"\bbase64\s+(?:-d|--decode)[^|\n]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b", re.IGNORECASE),
         re.compile(r">\s*/dev/(?:sd|nvme|vd|xvd)[a-z0-9]*", re.IGNORECASE),
         re.compile(r"chmod\s+-R\s+777\s+/(?:\s|$)"),

@@ -1045,6 +1045,11 @@ webhook_secret =
                             icacls_exe,
                             str(ld),
                             "/inheritance:r",
+                            "/remove:g",
+                            "*S-1-3-0",
+                            "*S-1-5-32-545",
+                            "*S-1-5-11",
+                            "*S-1-1-0",
                             "/grant:r",
                             "*S-1-5-18:(OI)(CI)F",
                             "*S-1-5-32-544:(OI)(CI)F",
@@ -1056,6 +1061,34 @@ webhook_secret =
                     )
                     if r_acl.returncode != 0:
                         raise PermissionError(f"Failed hardening Windows NTFS ACL on {ld}: {r_acl.stderr or r_acl.stdout}")
+                    # Strip any remaining explicit non-SYSTEM/non-Administrators write ACEs (e.g. creator/runner account).
+                    r_show = subprocess.run(
+                        [icacls_exe, str(ld)],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        shell=False,
+                    )
+                    if r_show.returncode == 0:
+                        ld_prefix = str(ld)
+                        for acl_ln in r_show.stdout.splitlines():
+                            clean_ln = acl_ln.strip()
+                            if not clean_ln or "Successfully processed" in clean_ln:
+                                continue
+                            if clean_ln.lower().startswith(ld_prefix.lower()):
+                                clean_ln = clean_ln[len(ld_prefix):].strip()
+                            if ":" not in clean_ln:
+                                continue
+                            principal = clean_ln.split(":", 1)[0].strip()
+                            p_low = principal.lower()
+                            if p_low and p_low not in ("nt authority\\system", "builtin\\administrators"):
+                                subprocess.run(
+                                    [icacls_exe, str(ld), "/remove:g", principal],
+                                    capture_output=True,
+                                    text=True,
+                                    timeout=10,
+                                    shell=False,
+                                )
                 for rf in (
                     self.state_file,
                     self.staged_manifest_file,
@@ -4403,8 +4436,13 @@ webhook_secret =
         When `dry_run=True`, evaluates staging in-memory with zero disk or state mutation.
         """
         target_os = self.detect_host_os(os_filter)
+        safe_os = re.sub(r"[^a-z0-9._-]", "_", str(target_os or "linux").lower()).strip("._") or "linux"
         stage_root = Path(custom_staging_dir) if custom_staging_dir else self.staging_dir
-        os_stage_dir = stage_root / target_os
+        stage_root_real = os.path.realpath(str(stage_root))
+        os_stage_real = os.path.realpath(os.path.join(stage_root_real, safe_os))
+        if os_stage_real != stage_root_real and not os_stage_real.startswith(stage_root_real + os.sep):
+            raise ValueError(f"Staging OS path escapes staging root: {target_os!r}")
+        os_stage_dir = Path(os_stage_real)
         if not dry_run:
             os_stage_dir.mkdir(parents=True, exist_ok=True)
 
@@ -4512,7 +4550,11 @@ webhook_secret =
                     continue
 
                 patch_id = p.id.replace(":", "-")
-                bundle_dir = os_stage_dir / patch_id.lower().replace(":", "-")
+                safe_bundle_slug = re.sub(r"[^a-z0-9._-]", "_", patch_id.lower()).strip("._") or "patch"
+                bundle_real = os.path.realpath(os.path.join(os_stage_real, safe_bundle_slug))
+                if not bundle_real.startswith(os_stage_real + os.sep):
+                    raise ValueError(f"Patch bundle path escapes staging OS dir: {patch_id!r}")
+                bundle_dir = Path(bundle_real)
                 requires_reboot = bool(
                     p.package_upgrade.requires_reboot
                     or p.hot_mitigation.downtime_required
@@ -6015,7 +6057,7 @@ webhook_secret =
         drained = False
         try:
             if pre_patch_hook:
-                print(f"[Kinetic FullAuto] Executing HA pre-patch drain hook: `{pre_patch_hook}`")
+                print(f"[Kinetic FullAuto] Executing HA pre-patch drain hook: `{redact_secret(pre_patch_hook)}`")
                 pre_hook_rc, pre_out = self.execute_shell(pre_patch_hook, dry_run=dry_run)
                 if pre_hook_rc != 0 and not dry_run:
                     self.log_audit(
@@ -6073,7 +6115,7 @@ webhook_secret =
         finally:
             pending_reboot_now = bool(patch_summary and patch_summary.get("reboot_scheduled") and not dry_run)
             if post_patch_hook and not pending_reboot_now and (drained or not pre_patch_hook):
-                print(f"[Kinetic FullAuto] Executing HA post-patch uncordon hook: `{post_patch_hook}`")
+                print(f"[Kinetic FullAuto] Executing HA post-patch uncordon hook: `{redact_secret(post_patch_hook)}`")
                 try:
                     post_hook_rc, _ = self.execute_shell(post_patch_hook, dry_run=dry_run)
                 except Exception:
@@ -6591,12 +6633,12 @@ webhook_secret =
                                 raise FeedIntegrityError(f"Airgap secondary feed metadata verification failed for '{src}': {lm_msg}")
                         items_list = self._load_normalized_feed_file_rows(fp, source_label=source_label)
                     else:
-                        sys.stderr.write(f"[Exultia Secondary Feed] Warning: Secondary feed file not found: {src}\n")
+                        sys.stderr.write(f"[Exultia Secondary Feed] Warning: Secondary feed file not found: {redact_secret(src)}\n")
                         continue
             except FeedIntegrityError:
                 raise
             except Exception as e:
-                sys.stderr.write(f"[Exultia Secondary Feed] Warning: Failed to load secondary feed '{src}': {e}\n")
+                sys.stderr.write(f"[Exultia Secondary Feed] Warning: Failed to load secondary feed '{redact_secret(src)}': {redact_secret(str(e))}\n")
                 continue
 
             loaded_for_src = 0
@@ -8661,7 +8703,7 @@ webhook_secret =
                         print(f"  [Kinetic Neural Healer] Engine: {eng_name} | Link: {dest_tag} | Category: {cat_name}")
                         print(f"  [Kinetic Neural Healer] Diagnosis: {cause_str}")
                         print(f"  [Kinetic Neural Healer] Inbound Redacted Repair: `{redacted_repair}`")
-                        print(f"  [Kinetic Neural Healer] Detokenized Local Command: `{repaired_cmd}`")
+                        print(f"  [Kinetic Neural Healer] Detokenized Local Command: `{redact_secret(repaired_cmd)}`")
 
                         if ai_mode == "manual":
                             if not sys.stdin or not sys.stdin.isatty():
