@@ -696,6 +696,13 @@ def _rpm_evr_ge(installed: str, minimum: str) -> bool:
 def _pkg_version_ge(family: str, installed: str, minimum: str) -> bool:
     if not installed or not minimum:
         return False
+    # Upstream advisories frequently omit packaging epochs (e.g. "3.0.7-27.el9_4.2" for RHEL "1:3.0.7-27.el9_4.2"
+    # or "8.9p1-3ubuntu0.11" for Ubuntu "1:8.9p1-3ubuntu0.11"). Align missing epoch to the installed epoch so
+    # an installed epoch > 0 never falsely satisfies an epoch-less minimum version (fail closed).
+    if family in ("ubuntu", "debian", "rhel", "suse") and ":" in installed and ":" not in minimum:
+        inst_ep = installed.split(":", 1)[0].strip()
+        if inst_ep.isdigit() and int(inst_ep) > 0:
+            minimum = f"{inst_ep}:{minimum}"
     try:
         if family in ("ubuntu", "debian") and shutil.which("dpkg"):
             return _run_argv(["dpkg", "--compare-versions", installed, "ge", minimum], timeout=10).returncode == 0

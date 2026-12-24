@@ -2341,9 +2341,11 @@ def _cli_entry_impl(raw_argv: Optional[List[str]] = None):
         if engine.learned_heals_file.exists():
             engine.learned_heals_file.unlink(missing_ok=True)
         import shutil
-        shutil.rmtree(engine.base_dir / "ai-demo", ignore_errors=True)
+        demo_dir = engine.base_dir / "ai-demo"
+        shutil.rmtree(demo_dir, ignore_errors=True)
+        demo_conf = demo_dir / "00-hotfix.conf"
 
-        demo_cmd_1 = "[[ -d /etc/ssh ]] && echo -e '# Exultia AI Hotfix\\nLoginGraceTime 0' > /var/lib/exultia/ai-demo/00-hotfix.conf && sshd -t"
+        demo_cmd_1 = f"[[ -d /etc/ssh ]] && echo -e '# Exultia AI Hotfix\\nLoginGraceTime 0' > {demo_conf} && sshd -t"
         print(f"\n[Stage 1] Executing broken command (Bashism `[[ ]]` + `echo -e` + custom path + bare `sshd` under /bin/sh):")
         print(f"  > {demo_cmd_1}")
         rc1, _ = engine.execute_shell(demo_cmd_1, dry_run=False, allow_self_heal=True)
@@ -2355,11 +2357,11 @@ def _cli_entry_impl(raw_argv: Optional[List[str]] = None):
         rc2, _ = engine.execute_shell(demo_cmd_2, dry_run=False, allow_self_heal=True)
         print(f"  => Stage 2 Final Result: {'PASS (rc=0)' if rc2 == 0 else f'FAIL (rc={rc2})'}")
 
-        shutil.rmtree(engine.base_dir / "ai-demo", ignore_errors=True)
         print(f"\n[Stage 3] Re-running Stage 1 command to demonstrate <1ms Learned Fleet Memory hit:")
         print(f"  > {demo_cmd_1}")
         rc3, _ = engine.execute_shell(demo_cmd_1, dry_run=False, allow_self_heal=True)
         print(f"  => Stage 3 Final Result: {'PASS (rc=0)' if rc3 == 0 else f'FAIL (rc={rc3})'}")
+        shutil.rmtree(demo_dir, ignore_errors=True)
         print("======================================================================\n")
         sys.exit(0 if (rc1 == 0 and rc2 == 0 and rc3 == 0) else 1)
 
