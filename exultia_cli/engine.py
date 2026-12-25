@@ -7143,10 +7143,14 @@ webhook_secret =
                             _prev_rev = None
                         try:
                             if isinstance(payload, dict) and isinstance(payload.get("feedMetadata"), dict):
+                                _is_demo_url = urllib.parse.urlparse(full_url).path.rstrip("/") == "/api/demo/patches/feed"
+                                _is_demo_payload = _is_demo_url and (payload.get("demoFeed") is True)
+                                _exp_feed = "vantage-demo-historical" if _is_demo_payload else "vantage-patches"
+                                _seq_path = self.config_dir / ("feed_seq_vantage_demo.json" if _is_demo_payload else "feed_seq_vantage.json")
                                 m_ok, m_msg = ProvenanceVerifier.verify_feed_metadata(
                                     payload["feedMetadata"],
-                                    expected_feed="vantage-patches",
-                                    state_path=self.config_dir / "feed_seq_vantage.json",
+                                    expected_feed=_exp_feed,
+                                    state_path=_seq_path,
                                     allow_unkeyed=False,
                                     item_ids=[str((p or {}).get("id") or "") for p in raw_payload_patches if isinstance(p, dict)],
                                 )
@@ -7210,10 +7214,14 @@ webhook_secret =
                     cached_doc = json.loads(cache_file.read_text(encoding="utf-8"))
                     if isinstance(cached_doc, dict) and isinstance(cached_doc.get("feedMetadata"), dict):
                         cached_raw_items = cached_doc.get("patches") or cached_doc.get("advisories") or []
+                        _is_demo_304 = (
+                            urllib.parse.urlparse(full_url).path.rstrip("/") == "/api/demo/patches/feed"
+                            and cached_doc.get("demoFeed") is True
+                        )
                         cm_ok, cm_msg = ProvenanceVerifier.verify_feed_metadata(
                             cached_doc["feedMetadata"],
-                            expected_feed="vantage-patches",
-                            state_path=self.config_dir / "feed_seq_vantage.json",
+                            expected_feed="vantage-demo-historical" if _is_demo_304 else "vantage-patches",
+                            state_path=self.config_dir / ("feed_seq_vantage_demo.json" if _is_demo_304 else "feed_seq_vantage.json"),
                             allow_unkeyed=False,
                             item_ids=[str((p or {}).get("id") or "") for p in cached_raw_items if isinstance(p, dict)],
                         )
@@ -7265,10 +7273,14 @@ webhook_secret =
                         cached_doc = json.loads(cache_file.read_text(encoding="utf-8"))
                         if isinstance(cached_doc, dict) and isinstance(cached_doc.get("feedMetadata"), dict):
                             cached_raw_items = cached_doc.get("patches") or cached_doc.get("advisories") or []
+                            _is_demo_off = (
+                                urllib.parse.urlparse(full_url).path.rstrip("/") == "/api/demo/patches/feed"
+                                and cached_doc.get("demoFeed") is True
+                            )
                             cm_ok, cm_msg = ProvenanceVerifier.verify_feed_metadata(
                                 cached_doc["feedMetadata"],
-                                expected_feed="vantage-patches",
-                                state_path=self.config_dir / "feed_seq_vantage.json",
+                                expected_feed="vantage-demo-historical" if _is_demo_off else "vantage-patches",
+                                state_path=self.config_dir / ("feed_seq_vantage_demo.json" if _is_demo_off else "feed_seq_vantage.json"),
                                 allow_unkeyed=False,
                                 item_ids=[str((p or {}).get("id") or "") for p in cached_raw_items if isinstance(p, dict)],
                             )
@@ -7295,10 +7307,14 @@ webhook_secret =
                     cached_doc = json.loads(cache_file.read_text(encoding="utf-8"))
                     if isinstance(cached_doc, dict) and isinstance(cached_doc.get("feedMetadata"), dict):
                         cached_raw_items = cached_doc.get("patches") or cached_doc.get("advisories") or []
+                        _is_demo_304 = (
+                            urllib.parse.urlparse(full_url).path.rstrip("/") == "/api/demo/patches/feed"
+                            and cached_doc.get("demoFeed") is True
+                        )
                         cm_ok, cm_msg = ProvenanceVerifier.verify_feed_metadata(
                             cached_doc["feedMetadata"],
-                            expected_feed="vantage-patches",
-                            state_path=self.config_dir / "feed_seq_vantage.json",
+                            expected_feed="vantage-demo-historical" if _is_demo_304 else "vantage-patches",
+                            state_path=self.config_dir / ("feed_seq_vantage_demo.json" if _is_demo_304 else "feed_seq_vantage.json"),
                             allow_unkeyed=False,
                             item_ids=[str((p or {}).get("id") or "") for p in cached_raw_items if isinstance(p, dict)],
                         )

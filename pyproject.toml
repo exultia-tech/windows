@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "exultia"
-version = "2.5.17"
+version = "2.5.18"
 description = "Exultia (xul) Source-Available Autonomous Patching, Vendor-Native Security Updater, Compliance Drift & Rollback Daemon"
 readme = "README.md"
 requires-python = ">=3.8"
