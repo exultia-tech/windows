@@ -1947,7 +1947,7 @@ webhook_secret =
             meta.get("verificationStatus") == "server_watermark_ed25519_verified"
             and meta.get("nodeOriginVerified") is True
             and not meta.get("watermarkExpired")
-            and str(meta.get("tier") or "").lower() in ("team", "enterprise", "fleet")
+            and str(meta.get("tier") or "").lower() in ("team", "enterprise", "fleet", "paid")
             and str(meta.get("watermarkSignature") or "").lower().startswith("ed25519:")
         ):
             return (True, meta, "Verified Ed25519 server license watermark configured.")
@@ -1963,7 +1963,7 @@ webhook_secret =
             meta,
             "Fleet & custom remote mirror modes require a valid signed Exultia offline license key "
             "(/etc/exultia/license.key) or authenticated Personal Access Token (exultia_pat_*). "
-            "Provision a free Community token (500 API calls/month) or Team/Enterprise fleet plan at https://exultia.tech/pricing.",
+            "Provision a Community token (500 API calls/month, unlimited hosts) or Enterprise ($100/mo) plan at https://exultia.tech/pricing.",
         )
 
     def _rotate_audit_file_if_needed(self) -> None:
