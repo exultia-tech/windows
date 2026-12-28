@@ -765,6 +765,12 @@ class KineticDaemon:
                 "target_os": self.os_distro,
                 "staging_directory": self.staging_dir,
                 "total_staged_for_os": 0,
+                "tracked_for_os": 0,
+                "already_applied_for_os": 0,
+                "pending_staged_count": 0,
+                "pending_non_reboot_count": 0,
+                "pending_reboot_count": 0,
+                "pending_unique_packages": 0,
                 "applied_non_reboot": [],
                 "applied_disruptive": [],
                 "deferred_disruptive": [],
@@ -785,6 +791,12 @@ class KineticDaemon:
                 "target_os": self.os_distro,
                 "staging_directory": self.staging_dir,
                 "total_staged_for_os": 0,
+                "tracked_for_os": 0,
+                "already_applied_for_os": 0,
+                "pending_staged_count": 0,
+                "pending_non_reboot_count": 0,
+                "pending_reboot_count": 0,
+                "pending_unique_packages": 0,
                 "applied_non_reboot": [],
                 "applied_disruptive": [],
                 "deferred_disruptive": [],
@@ -855,9 +867,16 @@ class KineticDaemon:
                     pass
         self.last_patch_management_summary = summary
 
+        tracked_total = summary.get("tracked_for_os", summary["total_staged_for_os"])
+        already_applied = summary.get("already_applied_for_os", 0)
+        pending_non_reboot = summary.get("pending_non_reboot_count", 0)
+        pending_reboot = summary.get("pending_reboot_count", 0)
+        pending_pkgs = summary.get("pending_unique_packages", 0)
         print(
             f"[Kinetic Daemon] OS Patch Summary ({summary['target_os']}): "
-            f"{summary['total_staged_for_os']} staged | "
+            f"{tracked_total} tracked ({already_applied} already applied, "
+            f"{pending_non_reboot} non-reboot pending, "
+            f"{pending_reboot} reboot-required pending across {pending_pkgs} pkgs) | "
             f"{len(summary['applied_non_reboot'])} non-reboot applied | "
             f"{len(summary['applied_disruptive'])} disruptive applied | "
             f"{len(summary['deferred_disruptive'])} deferred to window ({summary['off_peak_window']})"

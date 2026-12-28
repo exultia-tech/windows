@@ -5608,11 +5608,40 @@ webhook_secret =
                 except Exception:
                     pass
 
+        target_records = [r for r in all_records if r.os_distro == target_os]
+        already_applied_for_os = sum(
+            1 for r in target_records if r.status in ("applied", "applied_reboot_scheduled")
+        )
+        skipped_for_os = sum(
+            1
+            for r in target_records
+            if r.status in ("skipped_not_installed", "skipped_eol_repo", "blocked_strict_primitives")
+        )
+        pending_records = [
+            r for r in target_records if r.status in ("staged", "deferred_off_peak")
+        ]
+        pending_non_reboot_count = sum(1 for r in pending_records if not r.requires_reboot)
+        pending_reboot_count = sum(1 for r in pending_records if r.requires_reboot)
+        pending_unique_packages = len(
+            {
+                (r.package_name or "").strip().lower()
+                for r in pending_records
+                if (r.package_name or "").strip()
+            }
+        )
+
         return {
             "target_os": target_os,
             "staging_directory": str(stage_root),
             "staged_count": len(os_records),
             "total_staged_for_os": len(os_records),
+            "tracked_for_os": len(target_records),
+            "already_applied_for_os": already_applied_for_os,
+            "skipped_for_os": skipped_for_os,
+            "pending_staged_count": len(pending_records),
+            "pending_non_reboot_count": pending_non_reboot_count,
+            "pending_reboot_count": pending_reboot_count,
+            "pending_unique_packages": pending_unique_packages,
             "auto_patch_non_reboot": auto_patch_non_reboot,
             "disruptive_auto_reboot": disruptive_auto_reboot,
             "off_peak_window": effective_window,

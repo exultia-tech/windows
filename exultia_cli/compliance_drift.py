@@ -299,6 +299,86 @@ def _revert_ip_forward_sim(
     return _revert_sysctl_sim("net.ipv4.ip_forward", "0", custom_root, dry_run)
 
 
+def _should_supersede_sshd_directive(key: str, existing_val: str, desired_val: str) -> bool:
+    """Return True when an earlier Exultia sshd drop-in sets a looser/conflicting directive than baseline."""
+    k = key.strip().lower()
+    ex = existing_val.strip().lower()
+    des = desired_val.strip().lower()
+    if ex == des:
+        return False
+    if k in ("maxauthtries", "logingracetime", "clientaliveinterval", "clientalivecountmax"):
+        try:
+            ex_num = int(ex.rstrip("s"))
+            des_num = int(des.rstrip("s"))
+            # ClientAliveInterval 0 disables idle timeout (looser than any positive bound)
+            if k == "clientaliveinterval" and ex_num == 0 and des_num > 0:
+                return True
+            # Never weaken a strictly tighter numeric CVE guard (e.g. LoginGraceTime 0 vs baseline 60)
+            return ex_num > des_num
+        except ValueError:
+            return True
+    if k in (
+        "permitrootlogin",
+        "passwordauthentication",
+        "x11forwarding",
+        "hostbasedauthentication",
+        "permitemptypasswords",
+        "allowtcpforwarding",
+        "allowagentforwarding",
+    ) and des == "no":
+        return ex != "no"
+    return True
+
+
+def _reconcile_earlier_exultia_sshd_dropins(
+    target_dir: Path,
+    drift_filename: str,
+    key: str,
+    desired: str,
+) -> Dict[Path, Tuple[str, int]]:
+    """
+    OpenSSH evaluates `Include /etc/ssh/sshd_config.d/*.conf` first-match-wins in
+    lexicographical order. If an earlier Exultia-managed CVE drop-in (e.g.
+    `00-exultia-cve-*.conf`, which sorts before `00-exultia-drift.conf`) specifies a
+    looser value for `key`, comment out that looser line so the stricter baseline in
+    `00-exultia-drift.conf` takes effect without disturbing other CVE guard directives
+    or weakening strictly tighter directives like `LoginGraceTime 0`.
+
+    Returns `{path: (previous_content, mode)}` for atomic rollback if `sshd -t` fails.
+    """
+    backups: Dict[Path, Tuple[str, int]] = {}
+    if not target_dir.is_dir() or target_dir.is_symlink():
+        return backups
+    pat = re.compile(rf"^\s*{re.escape(key)}(?:\s+|=)(\S.*?)(?:\s+#.*)?$", flags=re.IGNORECASE)
+    for cand in sorted(target_dir.iterdir(), key=lambda p: p.name):
+        if cand.name >= drift_filename or not cand.name.endswith(".conf"):
+            continue
+        if "exultia" not in cand.name.lower():
+            continue
+        if cand.is_symlink() or not cand.is_file():
+            continue
+        try:
+            raw = cand.read_text(encoding="utf-8", errors="replace")
+            mode = (cand.stat().st_mode & 0o777) or 0o600
+        except OSError:
+            continue
+        changed = False
+        new_lines: List[str] = []
+        for line in raw.splitlines():
+            s = line.strip()
+            if s and not s.startswith("#"):
+                m = pat.match(line)
+                if m and _should_supersede_sshd_directive(key, m.group(1), desired):
+                    new_lines.append(f"# Superseded by stricter baseline in {drift_filename}: {s}")
+                    changed = True
+                    continue
+            new_lines.append(line)
+        if changed:
+            backups[cand] = (raw, mode)
+            _atomic_write_text(cand, "\n".join(new_lines) + "\n", default_mode=mode)
+    return backups
+
+
 def _check_sshd_param(key: str, desired: str, custom_root: Optional[Path] = None) -> Tuple[bool, str]:
     """Check OpenSSH configuration parameter (prefers effective `sshd -T` on live POSIX hosts)."""
     if custom_root is None and platform.system() in ("Linux", "FreeBSD"):
@@ -321,15 +401,18 @@ def _check_sshd_param(key: str, desired: str, custom_root: Optional[Path] = None
                             return (val.lower() != desired.lower(), val)
             except Exception:
                 pass
-    search_paths = []
-    if custom_root:
-        search_paths.append(custom_root / "etc" / "ssh" / "sshd_config.d" / "00-exultia-drift.conf")
-        search_paths.append(custom_root / "etc" / "ssh" / "sshd_config.d" / "99-exultia-drift.conf")
-        search_paths.append(custom_root / "etc" / "ssh" / "sshd_config")
+    search_paths: List[Path] = []
+    dropin_dir = (custom_root / "etc" / "ssh" / "sshd_config.d") if custom_root else Path("/etc/ssh/sshd_config.d")
+    main_cfg = (custom_root / "etc" / "ssh" / "sshd_config") if custom_root else Path("/etc/ssh/sshd_config")
+    # Match OpenSSH `Include /etc/ssh/sshd_config.d/*.conf` lexicographical first-match-wins order
+    if dropin_dir.is_dir() and not dropin_dir.is_symlink():
+        for cand in sorted(dropin_dir.iterdir(), key=lambda p: p.name):
+            if cand.name.endswith(".conf") and cand.is_file() and not cand.is_symlink():
+                search_paths.append(cand)
     else:
-        search_paths.append(Path("/etc/ssh/sshd_config.d/00-exultia-drift.conf"))
-        search_paths.append(Path("/etc/ssh/sshd_config.d/99-exultia-drift.conf"))
-        search_paths.append(Path("/etc/ssh/sshd_config"))
+        search_paths.append(dropin_dir / "00-exultia-drift.conf")
+        search_paths.append(dropin_dir / "99-exultia-drift.conf")
+    search_paths.append(main_cfg)
 
     for p in search_paths:
         if p.exists():
@@ -365,6 +448,7 @@ def _revert_sshd_param(key: str, desired: str, custom_root: Optional[Path] = Non
             return (False, f"Security policy rejected symlink target {target_file}")
         prev_target_content: Optional[str] = target_file.read_text(encoding="utf-8", errors="replace") if target_file.exists() else None
         prev_main_content: Optional[str] = None
+        prev_other_dropins: Dict[Path, Tuple[str, int]] = {}
         if platform.system() in ("Linux", "FreeBSD") and not custom_root and key == "PasswordAuthentication" and desired.lower() == "no":
             has_auth_keys = False
             key_candidates = [Path("/root/.ssh/authorized_keys")]
@@ -406,6 +490,7 @@ def _revert_sshd_param(key: str, desired: str, custom_root: Optional[Path] = Non
                     "Include /etc/ssh/sshd_config.d/*.conf\n" + cur_main.lstrip("\r\n"),
                     default_mode=0o644,
                 )
+        prev_other_dropins = _reconcile_earlier_exultia_sshd_dropins(target_dir, target_file.name, key, desired)
         lines = []
         if prev_target_content is not None:
             lines = [l for l in prev_target_content.splitlines() if not re.match(rf"^\s*{re.escape(key)}(?:\s|$|=)", l, flags=re.IGNORECASE)]
@@ -427,6 +512,8 @@ def _revert_sshd_param(key: str, desired: str, custom_root: Optional[Path] = Non
                         _atomic_write_text(target_file, prev_target_content, default_mode=0o600)
                     else:
                         target_file.unlink(missing_ok=True)
+                    for other_p, (other_raw, other_mode) in prev_other_dropins.items():
+                        _atomic_write_text(other_p, other_raw, default_mode=other_mode)
                     if prev_main_content is not None:
                         _atomic_write_text(main_cfg, prev_main_content, default_mode=0o644)
                     return (False, f"sshd -t failed after writing {key} {desired}; atomically rolled back: {(chk.stderr or chk.stdout).strip()[:160]}")

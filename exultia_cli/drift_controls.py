@@ -181,6 +181,35 @@ def _write_kv_param(
     return (True, f"Set {rendered} in {abs_path}")
 
 
+def _should_supersede_sshd_directive(key: str, existing_val: str, desired_val: str) -> bool:
+    """Return True when an earlier Exultia sshd drop-in sets a looser/conflicting directive than baseline."""
+    k = key.strip().lower()
+    ex = existing_val.strip().lower()
+    des = desired_val.strip().lower()
+    if ex == des:
+        return False
+    if k in ("maxauthtries", "logingracetime", "clientaliveinterval", "clientalivecountmax"):
+        try:
+            ex_num = int(ex.rstrip("s"))
+            des_num = int(des.rstrip("s"))
+            if k == "clientaliveinterval" and ex_num == 0 and des_num > 0:
+                return True
+            return ex_num > des_num
+        except ValueError:
+            return True
+    if k in (
+        "permitrootlogin",
+        "passwordauthentication",
+        "x11forwarding",
+        "hostbasedauthentication",
+        "permitemptypasswords",
+        "allowtcpforwarding",
+        "allowagentforwarding",
+    ) and des == "no":
+        return ex != "no"
+    return True
+
+
 def _read_sshd_effective(adapter: PlatformAdapter, key: str) -> Optional[str]:
     if adapter.is_live_posix:
         res = adapter.run_cmd(["sshd", "-T"], timeout=5)
@@ -189,7 +218,16 @@ def _read_sshd_effective(adapter: PlatformAdapter, key: str) -> Optional[str]:
                 parts = line.strip().split(None, 1)
                 if len(parts) == 2 and parts[0].lower() == key.lower():
                     return parts[1].strip()
-    for p in (adapter.sshd_dropin_path, "/etc/ssh/sshd_config.d/99-exultia-drift.conf", adapter.sshd_main_path):
+    search_paths: List[str] = []
+    dropin_dir = adapter.resolve_path("/etc/ssh/sshd_config.d")
+    if dropin_dir.is_dir() and not dropin_dir.is_symlink():
+        for cand in sorted(dropin_dir.iterdir(), key=lambda p: p.name):
+            if cand.name.endswith(".conf") and cand.is_file() and not cand.is_symlink():
+                search_paths.append(f"/etc/ssh/sshd_config.d/{cand.name}")
+    else:
+        search_paths.extend([adapter.sshd_dropin_path, "/etc/ssh/sshd_config.d/99-exultia-drift.conf"])
+    search_paths.append(adapter.sshd_main_path)
+    for p in search_paths:
         raw = adapter.read_text_safe(p)
         if not raw:
             continue
@@ -215,8 +253,10 @@ def _write_sshd_directives(
     modified: List[str] = []
     main_path = adapter.resolve_path(adapter.sshd_main_path)
     dropin_path = adapter.resolve_path(adapter.sshd_dropin_path)
+    dropin_dir = dropin_path.parent
     prev_main = main_path.read_text(encoding="utf-8", errors="replace") if main_path.exists() and not main_path.is_symlink() else None
     prev_dropin = dropin_path.read_text(encoding="utf-8", errors="replace") if dropin_path.exists() and not dropin_path.is_symlink() else None
+    prev_other_dropins: Dict[Path, Tuple[str, int]] = {}
 
     if prev_main is not None:
         m_inc = re.search(r"(?m)^\s*Include\s+[^\n#]*sshd_config\.d", prev_main)
@@ -236,6 +276,40 @@ def _write_sshd_directives(
             )
             modified.append(adapter.sshd_main_path)
 
+    # Reconcile any earlier Exultia-managed sshd_config.d drop-ins that sort before
+    # 00-exultia-drift.conf and specify a looser value (OpenSSH is first-match-wins),
+    # while preserving strictly tighter CVE guards like LoginGraceTime 0.
+    if dropin_dir.is_dir() and not dropin_dir.is_symlink():
+        for cand in sorted(dropin_dir.iterdir(), key=lambda p: p.name):
+            if cand.name >= dropin_path.name or not cand.name.endswith(".conf"):
+                continue
+            if "exultia" not in cand.name.lower() or cand.is_symlink() or not cand.is_file():
+                continue
+            try:
+                raw = cand.read_text(encoding="utf-8", errors="replace")
+                mode = (cand.stat().st_mode & 0o777) or 0o600
+            except OSError:
+                continue
+            changed = False
+            new_lines: List[str] = []
+            for line in raw.splitlines():
+                s = line.strip()
+                replaced = False
+                if s and not s.startswith("#"):
+                    for key, val in directives.items():
+                        m = re.match(rf"^\s*{re.escape(key)}(?:\s+|=)(\S.*?)(?:\s+#.*)?$", line, flags=re.IGNORECASE)
+                        if m and _should_supersede_sshd_directive(key, m.group(1), val):
+                            new_lines.append(f"# Superseded by stricter baseline in {dropin_path.name}: {s}")
+                            changed = True
+                            replaced = True
+                            break
+                if not replaced:
+                    new_lines.append(line)
+            if changed:
+                prev_other_dropins[cand] = (raw, mode)
+                atomic_write_text(cand, "\n".join(new_lines) + "\n", default_mode=mode)
+                modified.append(f"/etc/ssh/sshd_config.d/{cand.name}")
+
     lines: List[str] = []
     if prev_dropin is not None:
         lines = list(prev_dropin.splitlines())
@@ -254,6 +328,8 @@ def _write_sshd_directives(
             atomic_write_text(dropin_path, prev_dropin, default_mode=0o600)
         else:
             dropin_path.unlink(missing_ok=True)
+        for other_p, (other_raw, other_mode) in prev_other_dropins.items():
+            atomic_write_text(other_p, other_raw, default_mode=other_mode)
         if prev_main is not None and adapter.sshd_main_path in modified:
             atomic_write_text(main_path, prev_main, default_mode=0o644)
         return (False, syn_msg, [])
