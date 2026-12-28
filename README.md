@@ -1,7 +1,16 @@
-# Exultia Windows Server Host Daemon (`exultia.exe`)
+# [RETIRED in v2.5.21] Exultia Windows Server Host Daemon (`exultia.exe`)
+
+> [!IMPORTANT]
+> **Retired / Archived as of `v2.5.21` (December 2026):** The standalone Windows Server host daemon (`exultia.exe` / `install.ps1`) has been **retired** so Exultia focuses 100% of host daemon remediation on Linux `x86_64` servers (Ubuntu, Debian, Rocky/AlmaLinux/RHEL, Alpine, plus extended SUSE/Arch lab coverage).
+>
+> - **Active Linux Host Daemon (`exultia` / `xul`):** [`exultia-tech/linux`](https://github.com/exultia-tech/linux)
+> - **Read-Only Windows Server CVE Advisories & PowerShell/GPO Playbooks:** [`https://exultia.tech/vantage?os=windows`](https://exultia.tech/vantage?os=windows)
+> - **Unified Linux 9-Gate CI & 24-Sandbox Lab Reports:** [`exultia-tech/demo`](https://github.com/exultia-tech/demo)
+>
+> This repository is retained as a read-only historical archive under Elastic License 2.0 (`Elastic-2.0`). Signed `exultia.exe` release downloads return HTTP `410 Gone`, attestation requests return HTTP `404 Not Found`, and `install.ps1` exits safely without mutating hosts.
 
 [![License: Elastic-2.0](https://img.shields.io/badge/License-Elastic--2.0-blue.svg)](LICENSE)
-[![Unified CI & Source-Build Proofs](https://github.com/exultia-tech/demo/actions/workflows/verify-exultia.yml/badge.svg)](https://github.com/exultia-tech/demo/actions/workflows/verify-exultia.yml)
+[![Status: Retired in v2.5.21](https://img.shields.io/badge/Status-Retired_in_v2.5.21-red.svg)](https://exultia.tech/vantage?os=windows)
 
 Source-available Windows Server client agent for autonomous MSRC / WUA COM vulnerability patching, IIS / HTTP.sys / SMB / IPv6 zero-reboot compensating mitigations, pre-image registry & file rollback, NTFS `SYSTEM`/`Administrators` state isolation, and Ed25519 / SLSA L2 DSSE cryptographic provenance verification.
 
@@ -25,11 +34,9 @@ Administrators run `exultia.exe` with `SYSTEM` / Administrator privileges. Publi
 - **Windows Server 2019** (`x64`)
 - **Windows Server 2016** (`x64`)
 
-## Quick Install (Administrator PowerShell)
+## Quick Install (Retired)
 
-```powershell
-irm https://exultia.tech/install.ps1 | iex
-```
+> `https://exultia.tech/install.ps1` has been retired in `v2.5.21` and exits safely with code `1` without making host changes. For Linux servers, install via `curl -fsSL https://exultia.tech/install.sh | sudo sh`. For Windows Server CVEs, use read-only PowerShell/GPO playbooks at [`https://exultia.tech/vantage?os=windows`](https://exultia.tech/vantage?os=windows).
 
 ## Cryptographic Root of Trust
 
